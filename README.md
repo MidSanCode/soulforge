@@ -1,8 +1,35 @@
 # SoulForge
 
+[![构建与发布](https://github.com/MidSanCode/soulforge/actions/workflows/build.yml/badge.svg)](https://github.com/MidSanCode/soulforge/actions/workflows/build.yml)
+[![Release](https://img.shields.io/github/v/release/MidSanCode/soulforge?include_prereleases&sort=semver)](https://github.com/MidSanCode/soulforge/releases)
+
 一个用 Flutter 编写的 AI 角色扮演客户端，目标是复刻 [SillyTavern](https://github.com/SillyTavern/SillyTavern) 的核心能力，并兼容它的生态资产。
 
 > 角色卡、世界书、预设、正则脚本、聊天记录都能和 SillyTavern 互通。
+
+## 下载
+
+到 [Releases](https://github.com/MidSanCode/soulforge/releases) 取对应平台的包：
+
+| 平台 | 产物 | 说明 |
+|---|---|---|
+| Windows | `*-windows-x64.zip` | 解压即用 |
+| Linux | `*-linux-x64.tar.gz` | 解压后跑 `bundle/soulforge` |
+| macOS | `*-macos.zip` | **未签名**，首次打开要右键 → 打开 |
+| Android | `*-android.apk` | debug keystore 签名，可直接安装 |
+| iOS | `*-ios-unsigned.ipa` | **未签名**，需自行签名或用 AltStore 侧载 |
+| Web | `*-web.zip` | 静态站点，用任意 HTTP 服务器托管 |
+
+> 未签名的产物只适合自己测试。要正式分发，请自备证书重签。
+
+### 自己构建
+
+```bash
+flutter pub get
+flutter build windows --release   # 或 linux / macos / web / apk / ios --no-codesign
+```
+
+CI 上六个平台都是这样构建的，见 [`.github/workflows/build.yml`](.github/workflows/build.yml)。
 
 ---
 
@@ -349,6 +376,30 @@ lib/
 - 插件超时的强制中断（当前只能拒绝结果，不能打断死循环）
 - 插件签名验证（字段与算法已就位，安装时未校验）
 - 多语言 UI 切换（当前为中文）
+
+---
+
+## 持续集成
+
+[`.github/workflows/build.yml`](.github/workflows/build.yml) 覆盖六个平台，两种触发方式：
+
+**手动多选**：Actions → 构建与发布 → Run workflow，六个平台各一个复选框，
+想构建哪个勾哪个；再勾上「构建完成后创建 Release」就会打包上传。
+
+**打 tag 发版**：推一个 `v*` 的 tag 就会全平台构建并自动建 Release。
+
+```bash
+git tag v1.2.0
+git push origin v1.2.0
+```
+
+几个约定：
+
+- 版本号取自 `pubspec.yaml` 的 `version:`，产物名里带完整版本（含 `+build`）
+- 手动触发的 Release tag 是 `v<版本>-build.<run_number>`，不会和正式 tag 撞车
+- 某个平台挂了不会阻塞其它平台发布（`always() && !cancelled()`）
+- Web 产物的 `--base-href` 是 `/`；要部署到 GitHub Pages 子路径时改成 `/soulforge/`
+- 改完工作流先本地校验一遍结构：`dart run tool/check_workflow.dart`
 
 ---
 

@@ -7,7 +7,9 @@
 **当前状态**：在第四轮（移动端适配）基础上加了角色形象一键生成（AI 写提示词 +
 调生图模型）与 AI 工具调用能力，并内置了联网搜索插件。
 包名已统一为 `com.midsancode.soulforge`，旧数据目录自动搬迁。
-386 个测试通过（18 个跳过），Windows 与 Web 构建均成功。
+仓库已推到 https://github.com/MidSanCode/soulforge（public），
+GitHub Actions 覆盖 Windows/Linux/macOS/iOS/Android/Web 六平台构建与自动发布。
+386 个测试通过（18 个跳过），六平台 CI 构建全部成功。
 
 ### 最终验证记录（2026-11-27 第五轮）
 
@@ -23,6 +25,9 @@
 | 形象提示词 | 16 用例：外貌句提取、顺序、截断、风格、负向词 |
 | 命令名归一化 | 3 用例：前导斜杠、带插件前缀、空串 |
 | 旧数据搬迁 | 7 用例：路径推导 4 个 + 真实文件系统搬迁 3 个 |
+| CI 六平台构建 | Windows/Linux/macOS/iOS/Android/Web 全部 success |
+| CI 自动发布 | Release `v1.0.0-build.7` 收齐 6 个产物（apk/zip/tar.gz/ipa） |
+| `dart run tool/check_workflow.dart` | 全部通过（8 个 job） |
 
 ### 最终验证记录（2026-11-27 第四轮）
 
@@ -239,7 +244,39 @@ CompanyName 一改，目录就从
 路径推导抽成了纯函数 `computeLegacyDataRoot(newRoot)`，`test/legacy_path_test.dart`
 里 4 个用例覆盖路径推导、3 个用例在真实文件系统上跑搬迁。
 
-### 2.8 测试
+### 2.8 CI：六平台构建与自动发布
+
+仓库：https://github.com/MidSanCode/soulforge（public，默认分支 `main`）
+
+`.github/workflows/build.yml`，8 个 job：`prepare` + 六个平台 + `release`。
+
+- **手动多选**：`workflow_dispatch` 用六个 `type: boolean` 输入当复选框，
+  每个平台 job 的 `if: github.event_name == 'push' || inputs.<平台>`
+- **tag 发版**：推 `v*` tag 全平台构建 + 自动建 Release
+- **版本号**：`prepare` 从 `pubspec.yaml` 的 `version:` 拆出 `1.0.0` 与 `+1`，
+  手动触发的 tag 用 `v<semver>-build.<run_number>` 避免撞车
+- **部分失败不阻塞发布**：`release` 用
+  `if: ${{ always() && !cancelled() && (...) }}`，某平台挂了也把其它产物发出去
+- **产物命名**：`soulforge-<版本>-<平台>.<ext>`
+
+各平台的关键参数：
+
+| 平台 | runner | 关键点 |
+|---|---|---|
+| Android | ubuntu + JDK 17 | `flutter build apk --release`，debug keystore 签名可直接装 |
+| Windows | windows-latest | `Compress-Archive` 打 zip |
+| Linux | ubuntu + GTK 依赖 | 需要 `clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev libstdc++-12-dev` |
+| macOS | macos-latest | `CODE_SIGNING_ALLOWED=NO`，用 `ditto` 打包（`.app` 里有符号链接，`zip` 会破坏） |
+| iOS | macos-latest | `flutter build ios --release --no-codesign`，再拼 `Payload/` 打成未签名 ipa |
+| Web | ubuntu | `--base-href=/`（Flutter 拒绝 `./`） |
+
+**iOS/macOS 都是无签名**：macOS 产物首次打开要右键→打开；iOS 的 ipa 不能直接装，
+需要 AltStore 侧载或自行重签。
+
+本地改完工作流先跑 `dart run tool/check_workflow.dart`——它只校验结构与必需字段，
+action 的入参对不对只有真跑一次才知道。
+
+### 2.9 测试
 
 | 文件 | 数量 | 覆盖 |
 |---|---|---|
@@ -686,6 +723,9 @@ flutter test test/avatar_prompt_test.dart
 
 flutter build windows --release
 flutter build web --release  # 期望：√ Built build\web
+
+# 动过 .github/workflows/ 之后先跑这个，别等推上去才发现无效
+dart run tool/check_workflow.dart
 ```
 
 **Web 构建是最容易破的**：任何新增的 `dart:io` / `dart:ffi` 依赖都会让它失败。
@@ -880,6 +920,37 @@ node --check build/_check.js
     要改的是 Android 的 `applicationId` / `namespace` 和 Windows 的
     `CompanyName`，不是这个。
 
+42. **job 级 `if` 不能用 `|` 块标量** ——
+    ```yaml
+    if: |
+      always() && !cancelled() &&
+      (github.event_name == 'push' || inputs.release)
+    ```
+    块标量会带上换行，Actions 解析表达式时直接判**整个工作流无效**：
+    推上去之后 `gh api .../actions/workflows` 返回 `total_count: 0`，
+    Actions 页面根本看不到这个 workflow，也没有任何报错提示。
+    必须写成单行（可加 `${{ }}` 包裹）。
+    排查手法：`gh api repos/<owner>/<repo>/actions/workflows --jq '.total_count'`。
+
+43. **`run: |` 里的 heredoc 结束符不能带缩进** ——
+    YAML 块标量保留缩进，`<<EOF` 的 `EOF` 必须顶格，否则 bash 找不到
+    终止行，整个脚本语法错误。要么用 `<<-EOF` + tab，要么干脆别用 heredoc
+    （用 `printf` 拼多行字符串，或者 `--notes-file`）。
+
+44. **`flutter build web` 的 `--base-href` 必须是 `/` 开头结尾** ——
+    传 `./` 会被直接拒绝：`Received a --base-href value of "./"`。
+    要相对路径就没办法，只能选一个固定前缀；部署到子路径时改这一处。
+
+45. **`flutter_js` 在 AGP 9 上会因 Kotlin/Java target 不一致失败** ——
+    报 `Inconsistent JVM-target compatibility ... 'compileReleaseJavaWithJavac' (11)
+    and 'compileReleaseKotlin' (1.8)`。改不了 pub cache 里的插件，
+    在 `android/gradle.properties` 加一行
+    `kotlin.jvm.target.validation.mode=warning` 降级即可（两者都 ≥ Java 8，
+    dex 层兼容）。同一行也能兜住以后别的老插件。
+
+46. **CI 上 Android 偶尔 `Could not resolve kotlin-stdlib`** ——
+    Maven 网络抖动，不是配置问题，重跑就好。别急着改 gradle。
+
 ---
 
 ## 11. 文件速查
@@ -922,9 +993,19 @@ lib/ui/screens/chat_screen.dart          斜杠命令接到插件、帮助列出
 lib/core/io/store_factory_io.dart        +migrateLegacyDataRoot / computeLegacyDataRoot
 android/app/build.gradle.kts             namespace/applicationId → com.midsancode.soulforge
 android/app/src/main/kotlin/...          MainActivity 迁到 com/midsancode/soulforge/
+android/gradle.properties                +kotlin.jvm.target.validation.mode=warning
 windows/runner/Runner.rc                 CompanyName → com.midsancode
-README.md                                数据目录路径说明
+.github/workflows/build.yml              六平台构建 + 自动发布（8 个 job）
+.gitattributes                           锁死工作流/脚本行尾，二进制不转换
+tool/check_workflow.dart                 本地校验工作流 YAML 结构
+linux/ ios/ macos/                       flutter create 生成的平台脚手架
+README.md                                下载表、构建说明、CI 约定
 ```
+
+### 仓库
+
+https://github.com/MidSanCode/soulforge —— public，默认分支 `main`。
+发版：`git tag v1.2.0 && git push origin v1.2.0`，CI 自动建 Release。
 
 ### 第四轮新增
 

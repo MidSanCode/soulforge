@@ -90,7 +90,7 @@ void main() {
       }
 
       if (problems.isEmpty) {
-        print('✓ $name：${jobs.length} 个 job（${jobs.keys.join(', ')}）');
+        stdout.writeln('✓ $name：${jobs.length} 个 job（${jobs.keys.join(', ')}）');
       } else {
         stderr.writeln('✗ $name：');
         for (final p in problems) {
@@ -108,5 +108,5 @@ void main() {
     stderr.writeln('\n$failed 个工作流有问题');
     exit(1);
   }
-  print('\n全部通过');
+  stdout.writeln('\n全部通过');
 }

@@ -31,6 +31,8 @@ dev_dependencies:
   flutter_test:
     sdk: flutter
   flutter_lints: ^6.0.0
+  # tool/check_workflow.dart 用它解析 .github/workflows/*.yml
+  yaml: ^3.1.0
 
 # sqlite3 3.x 默认在构建时从 GitHub 下载预编译库，离线环境会失败。
 # 改成直接加载操作系统自带的 SQLite：
