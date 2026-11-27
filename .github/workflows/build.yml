@@ -55,7 +55,7 @@ jobs:
       version: ${{ steps.ver.outputs.version }}
       semver: ${{ steps.ver.outputs.semver }}
       tag: ${{ steps.ver.outputs.tag }}
-      sha_short: ${{ steps.ver.outputs.sha_short }}
+      short_sha: ${{ steps.ver.outputs.short_sha }}
     steps:
       - uses: actions/checkout@v4
       - id: ver
@@ -76,7 +76,7 @@ jobs:
             TAG="v${SEMVER}-build.${GITHUB_RUN_NUMBER}"
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "sha_short=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
           echo "版本: $RAW  语义版本: $SEMVER  发布 tag: $TAG"
 
   # ---------- Android ----------
@@ -319,10 +319,9 @@ jobs:
   release:
     name: 创建 Release
     needs: [prepare, android, windows, linux, macos, ios, web]
-    # 只要没被取消就继续：某个平台挂了也把其它平台的产物发出去
-    if: |
-      always() && !cancelled() &&
-      (github.event_name == 'push' || inputs.release)
+    # 只要没被取消就继续：某个平台挂了也把其它平台的产物发出去。
+    # 必须写成单行——job 级 if 用 `|` 块标量会带上换行，Actions 解析表达式时直接判无效。
+    if: ${{ always() && !cancelled() && (github.event_name == 'push' || inputs.release) }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -343,28 +342,27 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.prepare.outputs.tag }}
           VERSION: ${{ needs.prepare.outputs.version }}
-          SHA: ${{ needs.prepare.outputs.sha_short }}
+          SHA: ${{ needs.prepare.outputs.short_sha }}
         run: |
           set -euo pipefail
           if [ -z "$(ls -A dist)" ]; then
             echo "没有产物，跳过发布"
             exit 0
           fi
-          NOTES=$(cat <<EOF
-          SoulForge $VERSION（commit $SHA）
 
-          | 平台 | 说明 |
-          |---|---|
-          | Android | APK，debug keystore 签名，可直接安装 |
-          | Windows | 解压即用，x64 |
-          | Linux | 解压后运行 \`bundle/soulforge\` |
-          | macOS | 未签名，首次打开需右键 → 打开 |
-          | iOS | 未签名 ipa，需自行签名或用 AltStore 侧载 |
-          | Web | 静态站点，解压后用任意 HTTP 服务器托管 |
+          # 不要用 heredoc：`run: |` 里的内容带缩进，`<<EOF` 的结束符
+          # 必须顶格，否则 bash 找不到终止行，脚本直接语法错误。
+          NOTES=$(printf '%s\n\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n\n%s\n' \
+            "SoulForge ${VERSION}（commit ${SHA}）" \
+            '| 平台 | 说明 |' \
+            '|---|---|' \
+            '| Android | APK，debug keystore 签名，可直接安装 |' \
+            '| Windows | 解压即用，x64 |' \
+            '| Linux | 解压后运行 `bundle/soulforge` |' \
+            '| macOS | 未签名，首次打开需右键 → 打开 |' \
+            '| iOS | 未签名 ipa，需自行签名或用 AltStore 侧载 |' \
+            '> Web 为静态站点，解压后用任意 HTTP 服务器托管。未签名产物仅供测试。')
 
-          > 未签名的产物只能用于测试，正式分发请自行签名。
-          EOF
-          )
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "Release $TAG 已存在，改为上传/覆盖产物"
             gh release upload "$TAG" dist/* --clobber
