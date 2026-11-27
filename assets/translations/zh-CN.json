@@ -1,0 +1,92 @@
+{
+  "app": {
+    "tagline": "锻造属于你的灵魂"
+  },
+  "nav": {
+    "chats": "对话",
+    "characters": "角色",
+    "groups": "群聊",
+    "worlds": "世界书",
+    "plugins": "插件",
+    "settings": "设置"
+  },
+  "common": {
+    "save": "保存",
+    "cancel": "取消",
+    "delete": "删除",
+    "close": "关闭",
+    "add": "添加",
+    "confirm": "确定",
+    "refresh": "刷新",
+    "clear": "清空"
+  },
+  "usage": {
+    "title": "用量统计",
+    "rangeToday": "今日",
+    "rangeMonth": "本月",
+    "rangeAll": "全部",
+    "requests": "请求",
+    "tokens": "Tokens",
+    "cost": "费用",
+    "trend": "近 14 天",
+    "byModel": "按模型",
+    "recent": "最近记录",
+    "emptyTrend": "还没有用量记录。聊几句就会出现在这里。",
+    "emptyData": "暂无数据",
+    "emptyRecent": "暂无记录",
+    "unknownModel": "(未知模型)",
+    "storage": "存储：{}",
+    "clearTitle": "清空统计",
+    "clearMessage": "会删掉所有历史用量记录（不影响聊天记录）。额度判定会从 0 重新开始。",
+    "quotaCard": "{}额度",
+    "noLimit": "未设上限",
+    "remaining": "剩余 {} tokens",
+    "modelLimits": "{} 个模型单独限额",
+    "requestsCount": "{} 次",
+    "kind": {
+      "chat": "对话",
+      "iteration": "自迭代",
+      "image": "生图",
+      "tts": "语音"
+    },
+    "minutesAgo": "{} 分钟前"
+  },
+  "quota": {
+    "title": "额度限制",
+    "enable": "启用额度限制",
+    "enableHint": "超过上限时会直接拦住请求，不再花钱",
+    "period": "统计周期",
+    "periodDaily": "每天",
+    "periodMonthly": "每月",
+    "globalLimit": "全局 token 上限（留空或 0 = 不限）",
+    "globalLimitHint": "所有模型合计。填 0 表示不限制，只统计不拦截。",
+    "warnRatio": "告警阈值",
+    "warnRatioHint": "用到这个比例后，聊天页会提示一次，但不会拦截。",
+    "modelLimits": "分模型限额",
+    "modelLimitsEmpty": "还没有单独限额的模型。给贵的模型单独设一个上限，便宜的模型就不用管了。",
+    "addModel": "添加模型限额",
+    "modelName": "模型名（要和连接里填的一致）",
+    "modelLimit": "周期内 token 上限",
+    "pricing": "模型单价",
+    "pricingButton": "配置（用于估算费用）",
+    "pricingTitle": "模型单价",
+    "pricingHint": "每行一个模型：模型名 输入单价 输出单价（美元 / 每百万 token）。\n例：gpt-4o 2.5 10\n不填就不估算费用，只统计 token。",
+    "subtitleOff": "未启用 · 建议开启，避免额度被意外用完",
+    "subtitleNoLimit": "未设上限",
+    "subtitleModels": "{} 个模型单独限额",
+    "exhausted": "{}{}额度已用尽（{} / {} tokens）。可以到设置里调高上限，或换一个额度充足的模型。",
+    "warning": "{}{}额度已用 {}%（{} / {} tokens），注意别用完。",
+    "scopeGlobal": "全局",
+    "scopeModel": "模型「{}」",
+    "periodToday": "今日",
+    "periodThisMonth": "本月"
+  },
+  "settings": {
+    "usageSection": "用量与额度",
+    "usageTitle": "用量统计",
+    "usageSubtitle": "查看 token 消耗、费用与每日趋势",
+    "quotaTitle": "额度限制",
+    "language": "界面语言",
+    "languageHint": "切换后立即生效"
+  }
+}

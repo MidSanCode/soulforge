@@ -1,0 +1,92 @@
+{
+  "app": {
+    "tagline": "Forge a soul of your own"
+  },
+  "nav": {
+    "chats": "Chats",
+    "characters": "Characters",
+    "groups": "Groups",
+    "worlds": "World Info",
+    "plugins": "Plugins",
+    "settings": "Settings"
+  },
+  "common": {
+    "save": "Save",
+    "cancel": "Cancel",
+    "delete": "Delete",
+    "close": "Close",
+    "add": "Add",
+    "confirm": "OK",
+    "refresh": "Refresh",
+    "clear": "Clear"
+  },
+  "usage": {
+    "title": "Usage",
+    "rangeToday": "Today",
+    "rangeMonth": "This month",
+    "rangeAll": "All time",
+    "requests": "Requests",
+    "tokens": "Tokens",
+    "cost": "Cost",
+    "trend": "Last 14 days",
+    "byModel": "By model",
+    "recent": "Recent",
+    "emptyTrend": "No usage yet. Chat a little and it will show up here.",
+    "emptyData": "No data",
+    "emptyRecent": "No records",
+    "unknownModel": "(unknown model)",
+    "storage": "Storage: {}",
+    "clearTitle": "Clear usage data",
+    "clearMessage": "All historical usage records will be deleted (chat history is untouched). Quota counting restarts from zero.",
+    "quotaCard": "{} quota",
+    "noLimit": "no limit",
+    "remaining": "{} tokens left",
+    "modelLimits": "{} models with their own limit",
+    "requestsCount": "{} calls",
+    "kind": {
+      "chat": "Chat",
+      "iteration": "Iteration",
+      "image": "Image",
+      "tts": "Speech"
+    },
+    "minutesAgo": "{} min ago"
+  },
+  "quota": {
+    "title": "Quota limits",
+    "enable": "Enable quota limits",
+    "enableHint": "Requests are blocked once the limit is hit, so you stop spending",
+    "period": "Period",
+    "periodDaily": "Daily",
+    "periodMonthly": "Monthly",
+    "globalLimit": "Global token limit (empty or 0 = unlimited)",
+    "globalLimitHint": "Sum across all models. 0 means count only, never block.",
+    "warnRatio": "Warning threshold",
+    "warnRatioHint": "Once usage reaches this ratio the chat page shows a notice, but nothing is blocked.",
+    "modelLimits": "Per-model limits",
+    "modelLimitsEmpty": "No per-model limit yet. Set one for expensive models; cheap ones can stay unlimited.",
+    "addModel": "Add model limit",
+    "modelName": "Model name (must match the connection)",
+    "modelLimit": "Token limit per period",
+    "pricing": "Model pricing",
+    "pricingButton": "Configure (for cost estimates)",
+    "pricingTitle": "Model pricing",
+    "pricingHint": "One model per line: name input-price output-price (USD per million tokens).\nExample: gpt-4o 2.5 10\nLeave empty to skip cost estimates and only count tokens.",
+    "subtitleOff": "Disabled · turn it on to avoid burning through your quota",
+    "subtitleNoLimit": "no limit set",
+    "subtitleModels": "{} models with their own limit",
+    "exhausted": "{} {} quota exhausted ({} / {} tokens). Raise the limit in Settings or switch to a model with headroom.",
+    "warning": "{} {} quota at {}% ({} / {} tokens) — watch out.",
+    "scopeGlobal": "global",
+    "scopeModel": "model \"{}\"",
+    "periodToday": "Today's",
+    "periodThisMonth": "This month's"
+  },
+  "settings": {
+    "usageSection": "Usage & quota",
+    "usageTitle": "Usage",
+    "usageSubtitle": "Token spend, cost and daily trend",
+    "quotaTitle": "Quota limits",
+    "language": "Language",
+    "languageHint": "Applies immediately"
+  }
+}

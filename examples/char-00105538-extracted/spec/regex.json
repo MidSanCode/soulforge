@@ -1,0 +1,24 @@
+{
+	"scripts": [
+		{
+			"id": "strip-ooc",
+			"scriptName": "移除 OOC 注释",
+			"findRegex": "/\\(\\s*OOC[:：].*?\\)/gs",
+			"replaceString": "",
+			"disabled": false,
+			"markdownOnly": false,
+			"promptOnly": false,
+			"runOnEdit": false,
+			"placement": [
+				"ai_output"
+			],
+			"substituteRegex": 0,
+			"trimStrings": [],
+			"ephemeral": 0,
+			"minDepth": null,
+			"maxDepth": null,
+			"groupId": "",
+			"groupName": ""
+		}
+	]
+}

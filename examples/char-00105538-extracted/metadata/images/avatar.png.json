@@ -1,0 +1,14 @@
+{
+	"path": "assets/images/avatar.png",
+	"type": "image",
+	"size": 480503,
+	"sha256": "a5cdff62fec8d41e1d1b96d32034b38e0d970429ef8befe6a7afa203c41b0152",
+	"hash_algorithm": "sha256",
+	"created_time": 1795583630,
+	"last_update_time": 1795583630,
+	"extra": {},
+	"mime": "image/png",
+	"format": "png",
+	"width": 400,
+	"height": 400
+}

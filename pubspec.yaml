@@ -1,0 +1,51 @@
+name: soulforge
+description: "SoulForge - A SillyTavern-compatible AI roleplay client built with Flutter."
+publish_to: 'none'
+
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.12.2
+
+dependencies:
+  flutter:
+    sdk: flutter
+  cupertino_icons: ^1.0.8
+  http: ^1.5.0
+  path_provider: ^2.1.5
+  crypto: ^3.0.6
+  uuid: ^4.5.1
+  archive: ^4.0.7
+  file_picker: ^10.3.3
+  intl: ^0.20.2
+  collection: ^1.19.1
+  flutter_markdown: ^0.7.7+1
+  flutter_js: ^0.8.7
+  web: ^1.1.1
+  # 桌面端聊天库：FFI 直连系统 sqlite（Windows 走自带的 winsqlite3.dll），
+  # 不需要 sqlite3_flutter_libs，也不需要原生编译。
+  sqflite_common_ffi: ^2.4.2
+  easy_localization: ^3.0.8
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+# sqlite3 3.x 默认在构建时从 GitHub 下载预编译库，离线环境会失败。
+# 改成直接加载操作系统自带的 SQLite：
+#   Windows -> winsqlite3.dll（Win10 1703+ 自带，微软给 .NET 用的那套）
+#   Linux   -> libsqlite3.so
+#   macOS   -> libsqlite3.dylib
+# 代价是不再自带库，运行时若加载失败由 ChatStore 降级到 JSON 存储兜底。
+hooks:
+  user_defines:
+    sqlite3:
+      source: system
+      name_windows: winsqlite3
+      name: sqlite3
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/translations/

@@ -1,0 +1,44 @@
+{
+	"format": "lgdf",
+	"min_sdk": 1,
+	"name": "char-00105538",
+	"description": "示例角色，演示 .sfpack 角色包格式。",
+	"tags": [
+		"奇幻",
+		"冒险",
+		"示例"
+	],
+	"created_time": 1795583630,
+	"last_update_time": 1795583630,
+	"version": 1,
+	"extra": {
+		"soulforge": {
+			"profile": "character-pack",
+			"profile_version": 1,
+			"character_id": "lyra",
+			"entry": "spec/character.json",
+			"worlds": [
+				"spec/worlds/world-3b700c71.json"
+			],
+			"world_names": {
+				"spec/worlds/world-3b700c71.json": "艾瑟利亚大陆"
+			},
+			"preset": "spec/preset.json",
+			"regex": "spec/regex.json",
+			"avatar": "assets/images/avatar.png",
+			"requires": {
+				"optional_worlds": true,
+				"min_app_version": "1.0.0"
+			}
+		}
+	},
+	"display_name": "莱拉",
+	"author": "SoulForge",
+	"license": "CC0-1.0",
+	"author_sign": {
+		"algorithm": "RSA-SHA256",
+		"public_key": "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAnwDyr0vaW/yH0+37c1dE\nH4tiUbzGg5dz/G6duEp/lBu9cuMIr598nbOOaCE764LeJooAvc1OnAL4ebb1SBiZ\nkPwndKWz7VDxOpJL9RRtJSxqJ3jtn0dskPFqQ6J/4/iiwYPTx3koQPFoVv95dsS4\nX5HWI/6+XBgc8qNCBNjzHy90aP7k13SChKwpm9IuAqBukQUEPJcEn+DreM85qyFw\nnhGuMFBBbh6TKx9HHhyPbWVYvDGpJfRNPZ/5/MNGwCwzF+eUpX3taj2MinNQjKL2\nJCK2iSHwYaVTHsLHBezsF8jngeS8oE9CC5n0gvw8d9t+cZIC54dRvwH5+lPbrOFv\nHQIDAQAB\n-----END PUBLIC KEY-----\n",
+		"signature": "AFQWqdXzi2ktoxKlqic83xBDDVX9pnUb049dRZnf7Rae0t0VsFgM9ZWXJUe9I+1bPmClmJMC1UEO5GlZCFgIBChmLQt+ylEjkyctxfQmWaH/KWTsR3PGnP4frpgFmvGGtfc5y2t0jqO5YB+mrorkgSLhc6Kcf0ce05DDbzLBfQ/fPc4f9e5VnF140a7LU9cHT8E6bTlZ9aLYlwm6WICuikNz2kh0+9oawrokMyCuAGJIos2oBNM2+Nyd8L80R4pARB/iIEKz0rhVm+4zwTuqUrSB8a8l0+/K05eEPquteUGWe44LzjrhonsFQSo+wAtCXEMH0q2hqQMXncZbg7Ivqg==",
+		"signed_at": 1795583630
+	}
+}
