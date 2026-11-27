@@ -57,7 +57,7 @@ jobs:
       tag: ${{ steps.ver.outputs.tag }}
       short_sha: ${{ steps.ver.outputs.short_sha }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - id: ver
         run: |
           set -euo pipefail
@@ -86,7 +86,7 @@ jobs:
     if: github.event_name == 'push' || inputs.android
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: 安装 JDK 17
         uses: actions/setup-java@v4
@@ -127,7 +127,7 @@ jobs:
     if: github.event_name == 'push' || inputs.windows
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: 安装 Flutter
         uses: subosito/flutter-action@v2
@@ -162,7 +162,7 @@ jobs:
     if: github.event_name == 'push' || inputs.linux
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: 安装系统依赖
         run: |
@@ -204,7 +204,7 @@ jobs:
     if: github.event_name == 'push' || inputs.macos
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: 安装 Flutter
         uses: subosito/flutter-action@v2
@@ -247,7 +247,7 @@ jobs:
     if: github.event_name == 'push' || inputs.ios
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: 安装 Flutter
         uses: subosito/flutter-action@v2
@@ -287,7 +287,7 @@ jobs:
     if: github.event_name == 'push' || inputs.web
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: 安装 Flutter
         uses: subosito/flutter-action@v2
@@ -299,8 +299,9 @@ jobs:
       - run: flutter pub get
 
       - name: 构建
-        # 用相对路径，产物扔到任意子目录（包括 GitHub Pages 的 /repo/）都能跑
-        run: flutter build web --release --base-href=./
+        # Flutter 要求 base-href 以 / 开头且以 / 结尾，`./` 会被直接拒绝。
+        # 部署到 GitHub Pages 的 /soulforge/ 子路径时，把这里改成 /soulforge/。
+        run: flutter build web --release --base-href=/
 
       - name: 打包
         run: |
@@ -326,7 +327,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: 收集所有产物
         uses: actions/download-artifact@v4
