@@ -1,0 +1,376 @@
+name: 构建与发布
+
+# 触发方式：
+# 1. 手动（workflow_dispatch）：六个平台各一个复选框，想构建哪个勾哪个
+# 2. 打 tag（v1.2.3）：全平台构建 + 自动创建 GitHub Release
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      android:
+        description: 'Android（APK，debug 签名可直接安装）'
+        type: boolean
+        default: true
+      windows:
+        description: 'Windows（zip）'
+        type: boolean
+        default: true
+      linux:
+        description: 'Linux（tar.gz）'
+        type: boolean
+        default: true
+      macos:
+        description: 'macOS（zip，无签名）'
+        type: boolean
+        default: true
+      ios:
+        description: 'iOS（未签名 ipa，需自行签名后安装）'
+        type: boolean
+        default: true
+      web:
+        description: 'Web（静态站点 zip）'
+        type: boolean
+        default: true
+      release:
+        description: '构建完成后创建 Release 并上传产物'
+        type: boolean
+        default: false
+
+# 同一分支/tag 上重复触发时，取消旧的那次，省 runner 额度
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FLUTTER_VERSION: '3.44.4'
+
+jobs:
+  # ---------- 准备：算版本号 ----------
+  prepare:
+    name: 准备
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      semver: ${{ steps.ver.outputs.semver }}
+      tag: ${{ steps.ver.outputs.tag }}
+      sha_short: ${{ steps.ver.outputs.sha_short }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: ver
+        run: |
+          set -euo pipefail
+          # pubspec 里是 `version: 1.0.0+1`，拆成 1.0.0 和 build number
+          RAW=$(grep -E '^version:' pubspec.yaml | head -1 | sed -E 's/^version:[[:space:]]*//' | tr -d '\r')
+          SEMVER="${RAW%%+*}"
+          BUILD_NO="${RAW#*+}"
+          [ "$BUILD_NO" = "$RAW" ] && BUILD_NO=""
+          echo "version=$RAW" >> "$GITHUB_OUTPUT"
+          echo "semver=$SEMVER" >> "$GITHUB_OUTPUT"
+          # tag 触发时用 tag 名，手动触发时用 v<版本>-build.<run_number>，
+          # 避免和已有 tag 撞车
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="v${SEMVER}-build.${GITHUB_RUN_NUMBER}"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "sha_short=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+          echo "版本: $RAW  语义版本: $SEMVER  发布 tag: $TAG"
+
+  # ---------- Android ----------
+  android:
+    name: Android
+    needs: prepare
+    if: github.event_name == 'push' || inputs.android
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: 安装 Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - run: flutter pub get
+
+      - name: 构建 APK
+        # 项目没有配置正式签名，release 会退化成 debug keystore 签名，
+        # 产物可以直接装到手机上测试。
+        run: flutter build apk --release
+
+      - name: 重命名产物
+        run: |
+          mkdir -p dist
+          cp build/app/outputs/flutter-apk/app-release.apk \
+             "dist/soulforge-${{ needs.prepare.outputs.version }}-android.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: soulforge-android
+          path: dist/*.apk
+          if-no-files-found: error
+
+  # ---------- Windows ----------
+  windows:
+    name: Windows
+    needs: prepare
+    if: github.event_name == 'push' || inputs.windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - run: flutter pub get
+
+      - name: 构建
+        run: flutter build windows --release
+
+      - name: 打包
+        shell: pwsh
+        run: |
+          $ver = "${{ needs.prepare.outputs.version }}"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive -Path build/windows/x64/runner/Release/* `
+            -DestinationPath "dist/soulforge-$ver-windows-x64.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: soulforge-windows
+          path: dist/*.zip
+          if-no-files-found: error
+
+  # ---------- Linux ----------
+  linux:
+    name: Linux
+    needs: prepare
+    if: github.event_name == 'push' || inputs.linux
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装系统依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake ninja-build pkg-config \
+            libgtk-3-dev liblzma-dev libstdc++-12-dev libsqlite3-0
+
+      - name: 安装 Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - run: flutter pub get
+
+      - name: 构建
+        run: flutter build linux --release
+
+      - name: 打包
+        run: |
+          set -euo pipefail
+          VER="${{ needs.prepare.outputs.version }}"
+          mkdir -p dist
+          tar -czf "dist/soulforge-$VER-linux-x64.tar.gz" \
+            -C build/linux/x64/release bundle
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: soulforge-linux
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  # ---------- macOS ----------
+  macos:
+    name: macOS
+    needs: prepare
+    if: github.event_name == 'push' || inputs.macos
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - run: flutter pub get
+
+      - name: 构建（不签名）
+        # CI 上没有开发者证书，关掉签名。产物能跑，但首次打开要右键→打开。
+        env:
+          CODE_SIGNING_ALLOWED: 'NO'
+          CODE_SIGNING_REQUIRED: 'NO'
+          CODE_SIGN_IDENTITY: ''
+        run: flutter build macos --release
+
+      - name: 打包
+        # 用 ditto 而不是 zip：.app 里有符号链接，zip 会破坏它们
+        run: |
+          set -euo pipefail
+          VER="${{ needs.prepare.outputs.version }}"
+          APP=$(find build/macos/Build/Products/Release -maxdepth 1 -name '*.app' | head -1)
+          echo "产物: $APP"
+          mkdir -p dist
+          ditto -c -k --sequesterRsrc --keepParent "$APP" \
+            "dist/soulforge-$VER-macos.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: soulforge-macos
+          path: dist/*.zip
+          if-no-files-found: error
+
+  # ---------- iOS ----------
+  ios:
+    name: iOS
+    needs: prepare
+    if: github.event_name == 'push' || inputs.ios
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - run: flutter pub get
+
+      - name: 构建（不签名）
+        run: flutter build ios --release --no-codesign
+
+      - name: 打包成未签名 ipa
+        # 未签名 ipa 不能直接装：要么用 AltStore/Sideloadly 侧载，
+        # 要么自己重签。这里只负责把 Payload 结构打对。
+        run: |
+          set -euo pipefail
+          VER="${{ needs.prepare.outputs.version }}"
+          APP=$(find build/ios/iphoneos -maxdepth 1 -name '*.app' | head -1)
+          echo "产物: $APP"
+          rm -rf Payload && mkdir -p Payload dist
+          cp -R "$APP" Payload/
+          ditto -c -k --sequesterRsrc --keepParent Payload \
+            "dist/soulforge-$VER-ios-unsigned.ipa"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: soulforge-ios
+          path: dist/*.ipa
+          if-no-files-found: error
+
+  # ---------- Web ----------
+  web:
+    name: Web
+    needs: prepare
+    if: github.event_name == 'push' || inputs.web
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - run: flutter pub get
+
+      - name: 构建
+        # 用相对路径，产物扔到任意子目录（包括 GitHub Pages 的 /repo/）都能跑
+        run: flutter build web --release --base-href=./
+
+      - name: 打包
+        run: |
+          set -euo pipefail
+          VER="${{ needs.prepare.outputs.version }}"
+          mkdir -p dist
+          cd build/web && zip -qr "../../dist/soulforge-$VER-web.zip" . && cd -
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: soulforge-web
+          path: dist/*.zip
+          if-no-files-found: error
+
+  # ---------- 发布 ----------
+  release:
+    name: 创建 Release
+    needs: [prepare, android, windows, linux, macos, ios, web]
+    # 只要没被取消就继续：某个平台挂了也把其它平台的产物发出去
+    if: |
+      always() && !cancelled() &&
+      (github.event_name == 'push' || inputs.release)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 收集所有产物
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: 列一下拿到了什么
+        run: ls -lh dist
+
+      - name: 创建 Release 并上传
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SHA: ${{ needs.prepare.outputs.sha_short }}
+        run: |
+          set -euo pipefail
+          if [ -z "$(ls -A dist)" ]; then
+            echo "没有产物，跳过发布"
+            exit 0
+          fi
+          NOTES=$(cat <<EOF
+          SoulForge $VERSION（commit $SHA）
+
+          | 平台 | 说明 |
+          |---|---|
+          | Android | APK，debug keystore 签名，可直接安装 |
+          | Windows | 解压即用，x64 |
+          | Linux | 解压后运行 \`bundle/soulforge\` |
+          | macOS | 未签名，首次打开需右键 → 打开 |
+          | iOS | 未签名 ipa，需自行签名或用 AltStore 侧载 |
+          | Web | 静态站点，解压后用任意 HTTP 服务器托管 |
+
+          > 未签名的产物只能用于测试，正式分发请自行签名。
+          EOF
+          )
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG 已存在，改为上传/覆盖产物"
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --title "SoulForge $VERSION" \
+              --notes "$NOTES" \
+              --target "$GITHUB_SHA"
+          fi
