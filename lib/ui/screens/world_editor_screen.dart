@@ -169,9 +169,15 @@ class _WorldsScreenState extends State<WorldsScreen> {
   }
 
   Future<void> _importWorld() async {
-    final path = await pickFilePath(extensions: <String>['json']);
-    if (path == null) return;
-    final book = await app.importWorld(path);
+    // 走字节而不是路径：浏览器里没有真实文件路径
+    final picked = await pickFileBytes(extensions: <String>['json']);
+    if (!mounted) return;
+    if (picked == null) {
+      final reason = lastFilePickerError;
+      if (reason != null) showSnack(context, '选择文件失败：$reason', error: true);
+      return;
+    }
+    final book = await app.importWorldBytes(picked.bytes, name: picked.name);
     if (!mounted) return;
     if (book == null) {
       showSnack(context, '导入失败：无法解析该文件', error: true);

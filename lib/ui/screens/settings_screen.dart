@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:easy_localization/easy_localization.dart';
 import 'package:flutter/material.dart';
 
@@ -293,8 +295,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
           _NavTile(
             icon: Icons.backup_outlined,
             title: '导出完整备份',
-            subtitle: '所有角色、对话、世界书、设置',
+            subtitle: '所有角色（含头像）、对话、世界书、设置',
             onTap: _exportBackup,
+          ),
+          _NavTile(
+            icon: Icons.restore_outlined,
+            title: '导入完整备份',
+            subtitle: '从备份 JSON 恢复，按 id 覆盖合并',
+            onTap: _importBackup,
           ),
 
           const SizedBox(height: 24),
@@ -1491,13 +1499,95 @@ class _SettingsScreenState extends State<SettingsScreen> {
       final json = await app.exportBackup();
       final path = await saveFileWithDialog(
         suggestedName: 'soulforge-backup-${DateTime.now().millisecondsSinceEpoch}.json',
-        bytes: json.codeUnits,
+        bytes: utf8.encode(json),
         extensions: <String>['json'],
       );
       if (!mounted) return;
       if (path != null) showSnack(context, '备份已导出到 $path');
     } catch (e) {
       if (mounted) showSnack(context, '导出失败：$e', error: true);
+    }
+  }
+
+  /// 从备份 JSON 恢复。
+  ///
+  /// 走「读字节」而不是「读路径」，这样网页版也能用。
+  Future<void> _importBackup() async {
+    final files = await pickFileBytesList(extensions: <String>['json']);
+    if (!mounted) return;
+    if (files.isEmpty) {
+      final reason = lastFilePickerError;
+      if (reason != null) {
+        showSnack(context, '选择文件失败：$reason', error: true);
+      }
+      return;
+    }
+
+    final ok = await confirmDialog(
+      context,
+      title: '导入备份',
+      message: '将按 id 覆盖合并：备份里的同 id 条目会替换本地版本，'
+          '本地独有的数据保留。连接配置与设置也会被覆盖，确定继续？',
+      confirmLabel: '导入',
+    );
+    if (!ok || !mounted) return;
+
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => const AlertDialog(
+        content: Row(
+          children: <Widget>[
+            SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2)),
+            SizedBox(width: 16),
+            Text('正在恢复…'),
+          ],
+        ),
+      ),
+    );
+
+    BackupImportResult? result;
+    String? failure;
+    try {
+      final text = utf8.decode(files.first.bytes, allowMalformed: true);
+      result = await app.importBackup(text);
+    } catch (e) {
+      failure = e.toString();
+    }
+
+    if (!mounted) return;
+    Navigator.of(context, rootNavigator: true).pop();
+    if (!mounted) return;
+
+    if (failure != null) {
+      showSnack(context, '导入失败：$failure', error: true);
+      return;
+    }
+    if (result == null) return;
+    final res = result;
+    if (!res.ok) {
+      showSnack(context, res.errors.isEmpty ? '没有可导入的数据' : res.errors.first,
+          error: true);
+      return;
+    }
+    showSnack(context, '已恢复：${res.summary}');
+    if (res.errors.isNotEmpty) {
+      showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text('${res.errors.length} 项未能导入'),
+          content: SizedBox(
+            width: dialogWidth(context, 480),
+            child: ListView(
+              shrinkWrap: true,
+              children: res.errors.map((e) => Text('• $e')).toList(),
+            ),
+          ),
+          actions: <Widget>[
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('知道了')),
+          ],
+        ),
+      );
     }
   }
 

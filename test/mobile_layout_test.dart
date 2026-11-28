@@ -9,6 +9,7 @@ import 'package:soulforge/core/models/world_info.dart';
 import 'package:soulforge/state/app_state.dart';
 import 'package:soulforge/ui/home_shell.dart';
 import 'package:soulforge/ui/screens/character_edit_screen.dart';
+import 'package:soulforge/ui/screens/characters_screen.dart';
 import 'package:soulforge/ui/screens/character_forge_screen.dart';
 import 'package:soulforge/ui/screens/chat_screen.dart';
 import 'package:soulforge/ui/screens/connections_screen.dart';
@@ -225,5 +226,29 @@ void main() {
       await pumpScreen(tester, '预设编辑页宽屏', desktop,
           PresetEditorScreen(appState: appState, preset: appState.presetList.first));
     });
+  });
+
+  // 回归：角色卡片右下角原本并排 4 个图标（多出「导出」），
+  // 在 156dp 宽的卡片上会横向溢出；详情弹窗底部 5 个按钮在 320dp 上
+  // 更是溢出 200+px。两者都改成可换行 / 收进菜单。
+  group('角色卡片与详情弹窗', () {
+    for (final size in <Size>[phone, android]) {
+      testWidgets('角色库列表 @ ${size.width.toInt()}dp', (tester) async {
+        await pumpScreen(tester, '角色库列表', size, CharactersScreen(appState: appState));
+      });
+
+      testWidgets('角色详情弹窗 @ ${size.width.toInt()}dp', (tester) async {
+        useScreenSize(tester, size);
+        await tester.pumpWidget(wrapApp(Scaffold(
+          body: CharacterDetailDialog(
+            card: appState.characterList.first,
+            avatarLoader: () async => null,
+            chatCount: 3,
+          ),
+        )));
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(tester.takeException(), isNull, reason: '详情弹窗在 ${size.width}dp 下溢出');
+      });
+    }
   });
 }

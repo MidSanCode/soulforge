@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 
@@ -525,7 +526,11 @@ class _ImportPackDialogState extends State<ImportPackDialog> {
   String? _error;
   PackImportOutcome? _outcome;
   ValidationReport? _report;
+
+  /// 选中的文件。Web 端没有真实路径，所以内容存字节，
+  /// 路径只在桌面端从 [ImportPackDialog.initialPath] 传进来时才有。
   String? _selectedPath;
+  Uint8List? _bytes;
 
   AppState get app => widget.appState;
 
@@ -731,10 +736,17 @@ class _ImportPackDialogState extends State<ImportPackDialog> {
   }
 
   Future<void> _pickFile() async {
-    final path = await pickFilePath(extensions: <String>['sfpack']);
-    if (path == null) return;
+    final picked = await pickFileBytes(extensions: <String>['sfpack']);
+    if (picked == null) {
+      final reason = lastFilePickerError;
+      if (reason != null && mounted) {
+        setState(() => _error = '选择文件失败：$reason');
+      }
+      return;
+    }
     setState(() {
-      _selectedPath = path;
+      _bytes = picked.bytes;
+      _selectedPath = picked.name;
       _report = null;
       _outcome = null;
       _error = null;
@@ -743,15 +755,18 @@ class _ImportPackDialogState extends State<ImportPackDialog> {
   }
 
   Future<void> _validate() async {
+    final bytes = _bytes;
     final path = _selectedPath;
-    if (path == null) return;
+    if (bytes == null && path == null) return;
     setState(() {
       _busy = true;
       _error = null;
       _outcome = null;
     });
     try {
-      final report = await PackService(app).validateFile(path);
+      final report = bytes != null
+          ? PackService(app).validateBytes(bytes)
+          : await PackService(app).validateFile(path!);
       if (report == null) {
         setState(() => _error = '无法解析该文件，可能不是有效的 .sfpack');
       } else {
@@ -765,18 +780,25 @@ class _ImportPackDialogState extends State<ImportPackDialog> {
   }
 
   Future<void> _import() async {
+    final bytes = _bytes;
     final path = _selectedPath;
-    if (path == null) return;
+    if (bytes == null && path == null) return;
     setState(() {
       _busy = true;
       _error = null;
     });
     try {
-      final outcome = await PackService(app).importFromFile(
-        path,
-        onConflict: _policy,
-        verifySignatureStrict: _strictSignature,
-      );
+      final outcome = bytes != null
+          ? await PackService(app).importFromBytes(
+              bytes,
+              onConflict: _policy,
+              verifySignatureStrict: _strictSignature,
+            )
+          : await PackService(app).importFromFile(
+              path!,
+              onConflict: _policy,
+              verifySignatureStrict: _strictSignature,
+            );
       setState(() {
         _outcome = outcome;
         _report = outcome.report ?? _report;

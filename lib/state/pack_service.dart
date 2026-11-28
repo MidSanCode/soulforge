@@ -330,6 +330,15 @@ class PackService {
     try {
       final bytes = await JsonStore.readBytes(filePath);
       if (bytes == null) return null;
+      return validateBytes(bytes);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 只校验不导入（内存里的字节，Web 端走这条）。
+  ValidationReport? validateBytes(Uint8List bytes) {
+    try {
       final project = LgdfProject.fromZipBytes(bytes);
       return LgdfValidator(appVersion: appVersion).validate(project);
     } catch (_) {

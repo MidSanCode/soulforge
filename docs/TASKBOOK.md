@@ -9,22 +9,25 @@
 包名已统一为 `com.midsancode.soulforge`，旧数据目录自动搬迁。
 仓库已推到 https://github.com/MidSanCode/soulforge（public），
 GitHub Actions 覆盖 Windows/Linux/macOS/iOS/Android/Web 六平台构建与自动发布。
-386 个测试通过（18 个跳过），六平台 CI 构建全部成功。
+398 个测试通过（18 个跳过），六平台 CI 构建全部成功。
+导入导出已改成「读字节」链路，Web 端可以正常导入角色 / 角色包 / 世界书 / 完整备份。
 
 ### 最终验证记录（2026-11-27 第五轮）
 
 | 检查项 | 结果 |
 |---|---|
 | `flutter analyze` | **No issues found**（67s，全项目） |
-| `flutter test` | 386 passed, 18 skipped（本轮新增 64 个） |
-| `flutter build windows --release` | √ Built soulforge.exe（228s） |
-| `flutter build web --release` | √ Built build\web（290s） |
+| `flutter test` | 398 passed, 18 skipped（本轮新增 76 个） |
+| `flutter build windows --release` | √ Built soulforge.exe（240s） |
+| `flutter build web --release` | √ Built build\web（210s） |
 | exe 版本信息 | CompanyName `com.midsancode` · ProductName `soulforge` |
 | 工具调用解析 | 14 用例：单/多调用、围栏、坏参数、未闭合块 |
 | 搜索解析 | 24 用例：DDG html/lite、uddg 解包、SearXNG、失败回退 |
 | 形象提示词 | 16 用例：外貌句提取、顺序、截断、风格、负向词 |
 | 命令名归一化 | 3 用例：前导斜杠、带插件前缀、空串 |
 | 旧数据搬迁 | 7 用例：路径推导 4 个 + 真实文件系统搬迁 3 个 |
+| 完整备份往返 | 8 用例：头像/id/对话/世界书恢复、按 id 合并、坏 JSON、中文编码 |
+| 角色页布局 | 4 用例：角色库与详情弹窗在 320/360dp 不溢出 |
 | CI 六平台构建 | Windows/Linux/macOS/iOS/Android/Web 全部 success |
 | CI 自动发布 | Release `v1.0.0-build.7` 收齐 6 个产物（apk/zip/tar.gz/ipa） |
 | `dart run tool/check_workflow.dart` | 全部通过（8 个 job） |
@@ -283,6 +286,49 @@ action 的入参对不对只有真跑一次才知道。
 | `test/tool_calls_test.dart` | 14 | 单/多调用、引号大小写宽容、围栏、宽松 key:value、坏参数、未闭合块 |
 | `test/search_service_test.dart` | 24 | DDG html/lite 解析、uddg 解包、实体解码、SearXNG JSON、失败回退、UA 头 |
 | `test/avatar_prompt_test.dart` | 16 | 外貌句提取、顺序保持、截断、宏清理、风格片段、负向提示词 |
+| `test/backup_test.dart` | 8 | 备份往返：头像、id、对话、世界书、按 id 合并、坏 JSON、中文 |
+| `test/mobile_layout_test.dart` | +4 | 角色库与详情弹窗在 320/360dp 不溢出 |
+
+### 2.10 导入导出：Web 上「选不了文件」的根因
+
+现象：网页版点「导入角色」→ 选 PNG → 没有任何反应，或者提示文件不存在。
+
+根因是**用路径读文件**。`PlatformFile.path` 在浏览器里不是文件系统路径：
+- `withData: false` 时是 `data:` URL
+- `withData: true` 时是 `blob:` 临时地址
+- 某些浏览器直接给 `null`
+
+而导入链路是 `pickFilePaths()` → `importCharacterFile(path)` →
+`JsonStore.readBytes(path)`，拿 `blob:` 去按路径查 localStorage / 文件系统，
+必然拿不到，于是走 `ImportResult.failure('文件不存在')`。
+
+现在统一改成**读字节**：
+
+| 入口 | 旧 | 新 |
+|---|---|---|
+| 角色 PNG/JSON | `pickFilePaths` + `importCharacterFile` | `pickFileBytesList` + `importCharacterBytes` |
+| 角色包 `.sfpack` | `pickFilePath` + `validateFile/importFromFile` | `pickFileBytes` + `validateBytes/importFromBytes` |
+| 世界书 JSON | `pickFilePath` + `importWorld` | `pickFileBytes` + `importWorldBytes` |
+| 完整备份 | 无 | `pickFileBytesList` + `importBackup` |
+
+另外三件事：
+- **选择失败不再静默**。`lastFilePickerError` 记录原因，界面弹出来。
+  以前 `catch (_) { return null; }` 把异常吞了，用户只看到「点了没反应」。
+- **Web 上隐藏「角色文件夹」**：浏览器没有目录概念，`getDirectoryPath` 无效。
+- **单个角色导出**从「详情弹窗 → 导出」挪到了卡片右下角的 `⋮` 菜单，
+  不用先点进详情。详情弹窗底部 5 个按钮也从 `Row` 改成 `Wrap`（320dp 溢出 200+px）。
+
+### 2.11 完整备份的导入
+
+`AppState.exportBackup()` / `importBackup()` 是配对的，**version 2**：
+
+- 角色额外带 `soulforge_id`（对话靠它找归属）和 `soulforge_avatar`（base64 PNG）。
+  V2 规范里没有 id 也没有图，只备份 JSON 的话恢复出来全是占位图、对话全失联。
+- 恢复语义是**按 id 覆盖合并**：同 id 被备份覆盖，本地独有的保留。
+  比「先清空再导入」安全，代价是备份里删掉的条目不会被删掉。
+- 恢复完 `loadAll()` 重读磁盘，不做增量维护（少一类 bug）。
+- 导出用 `utf8.encode(json)` 而不是 `json.codeUnits`：后者遇到中文时
+  每个字符 > 255，`Uint8List.fromList` 会截断成乱码。
 
 ---
 
@@ -688,7 +734,7 @@ test/avatar_prompt_test.dart      形象提示词构造与外貌句提取       
 test/legacy_path_test.dart         旧包名数据目录推导 + 真实搬迁      ← 本轮新增 7 个
 ```
 
-**结果**：386 通过，18 跳过（其中 5 个是截图用例，默认 skip）。
+**结果**：398 通过，18 跳过（其中 5 个是截图用例，默认 skip）。
 
 **13 个跳过是 QuickJS 相关**：`flutter test` 的 VM 环境没有 `quickjs_c_bridge.dll`。
 插件真实执行逻辑（含拦截器桥接）**没有被自动化测试覆盖**，要手工验证。
@@ -949,7 +995,32 @@ node --check build/_check.js
     dex 层兼容）。同一行也能兜住以后别的老插件。
 
 46. **CI 上 Android 偶尔 `Could not resolve kotlin-stdlib`** ——
-    Maven 网络抖动，不是配置问题，重跑就好。别急着改 gradle。
+    Maven 网络抖动，重跑即可，不要改依赖版本。
+
+47. **Web 端 `PlatformFile.path` 不是文件路径** ——
+    它是 `blob:` / `data:` 临时地址或 `null`。任何「拿到 path 再
+    `File(path).readAsBytes()`」的导入逻辑在浏览器里都必然失败。
+    跨平台导入一律用 `pickFileBytes` / `pickFileBytesList`（`withData: true`）。
+
+48. **`json.codeUnits` 写文件会毁掉中文** ——
+    `codeUnits` 是 UTF-16 码元，中文都 > 255，`Uint8List.fromList` 会截断。
+    写文件前先 `utf8.encode(text)`。之前备份导出就是这么坏的。
+
+49. **弹窗底部的 `Row` 里放 4 个以上按钮必炸** ——
+    角色详情弹窗 5 个按钮在 320dp 上溢出 200+px。要么 `Wrap`，
+    要么把次要操作收进 `PopupMenuButton`。
+
+50. **别并发跑 `flutter` 命令** ——
+    两个 `flutter analyze` 同时跑会把 `bin/cache/engine.stamp` 卡成
+    delete-pending 状态，之后每次启动都报
+    `Move-Item: 当文件已存在时，无法创建该文件` /
+    `Error: Unable to determine engine version`。
+    解法：删掉 `bin/cache/engine.stamp` 再跑一次。
+
+51. **Git Bash 会把 `--base-href=/` 改写成本地路径** ——
+    裸 `/` 会被 MSYS 路径转换吃掉，传给 Flutter 的是
+    `F:/WorkBuddyAI/resources/vendor/PortableGit/`。
+    本地构建 Web 用 `MSYS_NO_PATHCONV=1 flutter build web --base-href=/`。
 
 ---
 
@@ -969,6 +1040,7 @@ test/tool_calls_test.dart                    14 个
 test/search_service_test.dart                24 个
 test/avatar_prompt_test.dart                 16 个
 test/legacy_path_test.dart                   7 个（路径推导 + 真实搬迁）
+test/backup_test.dart                        8 个（完整备份往返：头像/id/对话/合并/坏 JSON）
 ```
 
 ### 第五轮大幅修改
@@ -1000,6 +1072,20 @@ windows/runner/Runner.rc                 CompanyName → com.midsancode
 tool/check_workflow.dart                 本地校验工作流 YAML 结构
 linux/ ios/ macos/                       flutter create 生成的平台脚手架
 README.md                                下载表、构建说明、CI 约定
+```
+
+### 导入导出修复（同一轮次的补丁）
+
+```
+lib/ui/widgets/common.dart               +pickFileBytesList / lastFilePickerError
+lib/ui/screens/characters_screen.dart    导入改字节、卡片 +⋮ 菜单（导出/删除）、详情弹窗改 Wrap
+lib/ui/screens/settings_screen.dart      +导入完整备份、导出改 utf8.encode
+lib/ui/screens/pack_dialogs.dart         角色包导入改字节（Web 可用）
+lib/ui/screens/world_editor_screen.dart  世界书导入改字节（Web 可用）
+lib/state/app_state.dart                 exportBackup 带 id+头像、+importBackup、+BackupImportResult
+lib/state/pack_service.dart              +validateBytes
+test/backup_test.dart                    新增 8 个用例
+test/mobile_layout_test.dart             +4 个角色卡片/详情弹窗用例
 ```
 
 ### 仓库

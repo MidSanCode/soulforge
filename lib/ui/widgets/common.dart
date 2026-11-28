@@ -17,9 +17,10 @@ Future<String?> pickFilePath({List<String>? extensions}) async {
     );
     if (result == null || result.files.isEmpty) return null;
     final file = result.files.first;
-    // Web 端 path 为 null，退回文件名
+    // Web 端 path 是 blob: 临时地址或 null，读文件请用 [pickFileBytes]
     return file.path ?? file.name;
-  } catch (_) {
+  } catch (e) {
+    lastFilePickerError = e.toString();
     return null;
   }
 }
@@ -41,29 +42,57 @@ Future<List<String>> pickFilePaths({
         .map((f) => f.path ?? f.name)
         .where((e) => e.isNotEmpty)
         .toList();
-  } catch (_) {
+  } catch (e) {
+    lastFilePickerError = e.toString();
     return <String>[];
   }
 }
+
+/// 最近一次文件选择失败的原因。
+///
+/// 这些函数以前把异常全吞掉了，Web 上一旦失败就是「点了没反应」，
+/// 用户根本不知道发生了什么。现在把原因记下来，调用方可以弹出来。
+String? lastFilePickerError;
 
 /// 选择文件并返回字节（跨平台，Web 也能用）。
 ///
 /// 这是**推荐的导入方式**：不依赖真实文件路径。
 Future<({String name, Uint8List bytes})?> pickFileBytes({List<String>? extensions}) async {
+  final files = await pickFileBytesList(extensions: extensions, allowMultiple: false);
+  return files.isEmpty ? null : files.first;
+}
+
+/// 选择多个文件并直接读出内容。
+///
+/// **Web 端导入必须走这个**：浏览器里没有真实路径，`PlatformFile.path`
+/// 要么是 null，要么是 `blob:` 临时地址，拿它去读文件必然失败。
+Future<List<({String name, Uint8List bytes})>> pickFileBytesList({
+  List<String>? extensions,
+  bool allowMultiple = true,
+}) async {
+  lastFilePickerError = null;
   try {
     final result = await FilePicker.platform.pickFiles(
       type: extensions == null ? FileType.any : FileType.custom,
       allowedExtensions: extensions,
+      allowMultiple: allowMultiple,
       withData: true,
       dialogTitle: '选择文件',
     );
-    if (result == null || result.files.isEmpty) return null;
-    final file = result.files.first;
-    final bytes = file.bytes;
-    if (bytes == null) return null;
-    return (name: file.name, bytes: bytes);
-  } catch (_) {
-    return null;
+    if (result == null) return const <({String name, Uint8List bytes})>[];
+    final out = <({String name, Uint8List bytes})>[];
+    for (final file in result.files) {
+      final bytes = file.bytes;
+      if (bytes == null) {
+        lastFilePickerError = '读不到「${file.name}」的内容';
+        continue;
+      }
+      out.add((name: file.name, bytes: bytes));
+    }
+    return out;
+  } catch (e) {
+    lastFilePickerError = e.toString();
+    return const <({String name, Uint8List bytes})>[];
   }
 }
 

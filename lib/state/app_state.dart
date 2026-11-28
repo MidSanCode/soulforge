@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 
@@ -669,13 +670,28 @@ class AppState extends ChangeNotifier {
   }
 
   /// 备份全部数据为一个 JSON 字符串。
+  ///
+  /// 头像单独以 base64 塞进 `soulforge_avatar`：角色卡的 V2 JSON 里没有图，
+  /// 只备份 JSON 的话恢复出来全是占位图。角色 id 也一并存下来，
+  /// 否则对话记录会找不到归属。
   Future<String> exportBackup() async {
+    final charMaps = <Map<String, dynamic>>[];
+    for (final card in characterList) {
+      final map = card.toV2Json();
+      map['soulforge_id'] = card.id;
+      final avatar = await characters.readAvatar(card.id);
+      if (avatar != null && avatar.isNotEmpty) {
+        map['soulforge_avatar'] = base64Encode(avatar);
+      }
+      charMaps.add(map);
+    }
+
     final map = <String, dynamic>{
-      'version': 1,
+      'version': 2,
       'exportedAt': DateTime.now().toIso8601String(),
       'settings': settings.toJson(),
       'connections': connectionList.map((e) => e.toJson()).toList(),
-      'characters': characterList.map((e) => e.toV2Json()).toList(),
+      'characters': charMaps,
       'worlds': worldList.map((e) => e.toJson()).toList(),
       'presets': presetList.map((e) => e.toJson()).toList(),
       'personas': personaList.map((e) => e.toJson()).toList(),
@@ -685,6 +701,219 @@ class AppState extends ChangeNotifier {
       'chats': chatList.map((e) => e.toJson()).toList(),
     };
     return _encode(map);
+  }
+
+  /// 从备份 JSON 恢复数据。
+  ///
+  /// 采用「按 id 覆盖合并」：同名同 id 的条目被备份里的版本替换，
+  /// 备份里没有的本地数据保留。这样在已有数据的设备上恢复也不会把
+  /// 本机新建的角色冲掉，代价是备份里已删除的条目不会被删掉。
+  Future<BackupImportResult> importBackup(String json) async {
+    Object? decoded;
+    try {
+      decoded = jsonDecode(json);
+    } catch (e) {
+      return BackupImportResult.failure('不是合法的 JSON：$e');
+    }
+    if (decoded is! Map) {
+      return BackupImportResult.failure('备份文件格式不对（顶层不是对象）');
+    }
+    final root = Map<String, dynamic>.from(decoded);
+    final counts = <String, int>{};
+    final errors = <String>[];
+
+    // ---------- 角色（含头像） ----------
+    var n = 0;
+    for (final raw in _asMapList(root['characters'])) {
+      try {
+        final map = Map<String, dynamic>.from(raw);
+        final id = (map.remove('soulforge_id') as String?) ??
+            'char_${DateTime.now().microsecondsSinceEpoch}_$n';
+        final avatarRaw = map.remove('soulforge_avatar');
+        final card = CharacterCard.fromJson(map, id: id);
+        if (!card.hasContent) continue;
+        Uint8List? avatar;
+        if (avatarRaw is String && avatarRaw.isNotEmpty) {
+          try {
+            avatar = base64Decode(avatarRaw);
+          } catch (_) {
+            // 图片坏了不影响角色本身
+          }
+        }
+        await characters.save(card, avatarBytes: avatar);
+        n++;
+      } catch (e) {
+        errors.add('角色：$e');
+      }
+    }
+    counts['角色'] = n;
+
+    // ---------- 世界书 ----------
+    n = 0;
+    for (final raw in _asMapList(root['worlds'])) {
+      try {
+        final book = WorldInfoBook.fromJson(Map<String, dynamic>.from(raw));
+        await worlds.save(book);
+        n++;
+      } catch (e) {
+        errors.add('世界书：$e');
+      }
+    }
+    counts['世界书'] = n;
+
+    // ---------- 预设 ----------
+    n = 0;
+    for (final raw in _asMapList(root['presets'])) {
+      try {
+        await presets.save(Preset.fromJson(Map<String, dynamic>.from(raw)));
+        n++;
+      } catch (e) {
+        errors.add('预设：$e');
+      }
+    }
+    counts['预设'] = n;
+
+    // ---------- 人格 ----------
+    n = 0;
+    for (final raw in _asMapList(root['personas'])) {
+      try {
+        await personas.save(Persona.fromJson(Map<String, dynamic>.from(raw)));
+        n++;
+      } catch (e) {
+        errors.add('人格：$e');
+      }
+    }
+    counts['人格'] = n;
+
+    // ---------- 正则 ----------
+    n = 0;
+    for (final raw in _asMapList(root['regex'])) {
+      try {
+        await regexScripts.save(RegexScript.fromJson(Map<String, dynamic>.from(raw)));
+        n++;
+      } catch (e) {
+        errors.add('正则：$e');
+      }
+    }
+    counts['正则'] = n;
+
+    // ---------- 快捷回复 ----------
+    final replies = <QuickReply>[];
+    for (final raw in _asMapList(root['quickReplies'])) {
+      try {
+        replies.add(QuickReply.fromJson(Map<String, dynamic>.from(raw)));
+      } catch (e) {
+        errors.add('快捷回复：$e');
+      }
+    }
+    if (replies.isNotEmpty) {
+      final merged = <String, QuickReply>{
+        for (final r in quickReplyList) r.id: r,
+        for (final r in replies) r.id: r,
+      };
+      await quickReplies.saveAll(merged.values.toList());
+    }
+    counts['快捷回复'] = replies.length;
+
+    // ---------- 角色分组 ----------
+    final groupsIn = <CharacterGroup>[];
+    for (final raw in _asMapList(root['groups'])) {
+      try {
+        groupsIn.add(CharacterGroup.fromJson(Map<String, dynamic>.from(raw)));
+      } catch (e) {
+        errors.add('分组：$e');
+      }
+    }
+    if (groupsIn.isNotEmpty) {
+      final merged = <String, CharacterGroup>{
+        for (final g in groupList) g.id: g,
+        for (final g in groupsIn) g.id: g,
+      };
+      await groups.saveAll(merged.values.toList());
+    }
+    counts['分组'] = groupsIn.length;
+
+    // ---------- 对话 ----------
+    n = 0;
+    for (final raw in _asMapList(root['chats'])) {
+      try {
+        final chat = ChatSession.fromJson(Map<String, dynamic>.from(raw));
+        await chats.save(chat);
+        n++;
+      } catch (e) {
+        errors.add('对话：$e');
+      }
+    }
+    counts['对话'] = n;
+
+    // ---------- 连接与设置 ----------
+    final conns = <ConnectionProfile>[];
+    for (final raw in _asMapList(root['connections'])) {
+      try {
+        conns.add(ConnectionProfile.fromJson(Map<String, dynamic>.from(raw)));
+      } catch (e) {
+        errors.add('连接：$e');
+      }
+    }
+    if (conns.isNotEmpty) {
+      final merged = <String, ConnectionProfile>{
+        for (final c in connectionList) c.id: c,
+        for (final c in conns) c.id: c,
+      };
+      connectionList = merged.values.toList();
+      counts['连接'] = conns.length;
+    }
+
+    final settingsRaw = root['settings'];
+    if (settingsRaw is Map) {
+      try {
+        final restored = AppSettings.fromJson(Map<String, dynamic>.from(settingsRaw));
+        // 引用不到已存在的连接时保留原来的选择，避免设置成空
+        if (restored.activeConnectionId != null &&
+            !connectionList.any((c) => c.id == restored.activeConnectionId)) {
+          restored.activeConnectionId = settings.activeConnectionId;
+        }
+        settings = restored;
+        counts['设置'] = 1;
+      } catch (e) {
+        errors.add('设置：$e');
+      }
+    }
+    await _saveConnections();
+
+    // 内存里的列表直接按磁盘重读一遍，避免增量维护出错
+    await loadAll();
+
+    return BackupImportResult(counts: counts, errors: errors);
+  }
+
+  List<Map<dynamic, dynamic>> _asMapList(Object? raw) {
+    if (raw is! List) return const <Map<dynamic, dynamic>>[];
+    return raw.whereType<Map<dynamic, dynamic>>().toList();
+  }
+}
+
+/// 备份恢复的结果统计。
+class BackupImportResult {
+  const BackupImportResult({required this.counts, required this.errors});
+
+  BackupImportResult.failure(String message)
+      : counts = const <String, int>{},
+        errors = <String>[message];
+
+  final Map<String, int> counts;
+  final List<String> errors;
+
+  int get total => counts.values.fold(0, (a, b) => a + b);
+  bool get ok => total > 0;
+
+  /// 形如「角色 12、对话 40、世界书 3」。
+  String get summary {
+    final parts = counts.entries
+        .where((e) => e.value > 0)
+        .map((e) => '${e.key} ${e.value}')
+        .toList();
+    return parts.isEmpty ? '没有可导入的数据' : parts.join('、');
   }
 }
 

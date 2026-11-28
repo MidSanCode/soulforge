@@ -1,5 +1,4 @@
-import 'dart:typed_data';
-
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../../core/io/repositories.dart';
@@ -162,6 +161,7 @@ class _CharactersScreenState extends State<CharactersScreen> {
                         onTap: () => _openCharacter(card),
                         onEdit: () => _editCharacter(card),
                         onChat: () => _startChat(card),
+                        onExport: () => _exportCharacter(card),
                         onDelete: () => _deleteCharacter(card),
                       );
                     },
@@ -444,13 +444,16 @@ class _CharactersScreenState extends State<CharactersScreen> {
               subtitle: '含头像、世界书、预设、正则 —— 自动校验与验签',
               onTap: () => Navigator.pop(ctx, 'sfpack'),
             ),
-            const SizedBox(height: 8),
-            _ImportOption(
-              icon: Icons.folder_open,
-              title: '角色文件夹',
-              subtitle: '批量导入整个 characters 目录',
-              onTap: () => Navigator.pop(ctx, 'dir'),
-            ),
+            // 浏览器没有目录概念，这个入口在 Web 上只会点了没反应
+            if (!kIsWeb) ...<Widget>[
+              const SizedBox(height: 8),
+              _ImportOption(
+                icon: Icons.folder_open,
+                title: '角色文件夹',
+                subtitle: '批量导入整个 characters 目录',
+                onTap: () => Navigator.pop(ctx, 'dir'),
+              ),
+            ],
           ],
         ),
         actions: <Widget>[
@@ -478,17 +481,31 @@ class _CharactersScreenState extends State<CharactersScreen> {
         if (!mounted) return;
         _showImportResult(result);
       } else {
-        final paths = await pickFilePaths(
+        // 一律走「读字节」而不是「读路径」：
+        // 浏览器里没有真实文件路径，path 要么是 null 要么是 blob: 临时地址，
+        // 拿它去 File.readAsBytes 必然失败 —— 这就是网页版导入没反应的原因。
+        final files = await pickFileBytesList(
           extensions: mode == 'png' ? <String>['png'] : <String>['json'],
-          allowMultiple: true,
         );
-        if (paths.isEmpty) return;
+        if (!mounted) return;
+        if (files.isEmpty) {
+          final reason = lastFilePickerError;
+          showSnack(
+            context,
+            reason == null ? '没有选择文件' : '选择文件失败：$reason',
+            error: reason != null,
+          );
+          return;
+        }
         final imported = <CharacterCard>[];
         final errors = <String>[];
-        for (final p in paths) {
-          final result = await app.importCharacterFile(p);
+        for (final file in files) {
+          final result = await app.importCharacterBytes(
+            file.bytes,
+            fileName: file.name,
+          );
           imported.addAll(result.cards);
-          if (result.message != null) errors.add(result.message!);
+          if (result.message != null) errors.add('${file.name}：${result.message}');
         }
         if (!mounted) return;
         _showImportResult(ImportResult(cards: imported, errors: errors));
@@ -631,6 +648,7 @@ class CharacterTile extends StatelessWidget {
     required this.onTap,
     required this.onEdit,
     required this.onChat,
+    required this.onExport,
     required this.onDelete,
   });
 
@@ -639,6 +657,7 @@ class CharacterTile extends StatelessWidget {
   final VoidCallback onTap;
   final VoidCallback onEdit;
   final VoidCallback onChat;
+  final VoidCallback onExport;
   final VoidCallback onDelete;
 
   @override
@@ -695,7 +714,9 @@ class CharacterTile extends StatelessWidget {
                         const Spacer(),
                         _MiniIcon(icon: Icons.chat_bubble_outline, onTap: onChat, tooltip: '开始对话'),
                         _MiniIcon(icon: Icons.edit_outlined, onTap: onEdit, tooltip: '编辑'),
-                        _MiniIcon(icon: Icons.delete_outline, onTap: onDelete, tooltip: '删除'),
+                        // 导出和删除收进菜单：卡片最窄只有 156dp，
+                        // 四个并排图标会横向溢出；导出也不该藏在详情弹窗里。
+                        _TileMenu(onExport: onExport, onDelete: onDelete),
                       ],
                     ),
                   ],
@@ -730,6 +751,57 @@ class _MiniIcon extends StatelessWidget {
           height: 40,
           child: Icon(icon, size: 18, color: SoulForgeTheme.ash),
         ),
+      ),
+    );
+  }
+}
+
+/// 卡片右下角的「更多」菜单：导出 / 删除。
+class _TileMenu extends StatelessWidget {
+  const _TileMenu({required this.onExport, required this.onDelete});
+
+  final VoidCallback onExport;
+  final VoidCallback onDelete;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      width: 40,
+      height: 40,
+      child: PopupMenuButton<String>(
+        tooltip: '更多',
+        padding: EdgeInsets.zero,
+        icon: const Icon(Icons.more_vert, size: 18, color: SoulForgeTheme.ash),
+        onSelected: (value) {
+          switch (value) {
+            case 'export':
+              onExport();
+              break;
+            case 'delete':
+              onDelete();
+              break;
+          }
+        },
+        itemBuilder: (_) => const <PopupMenuEntry<String>>[
+          PopupMenuItem<String>(
+            value: 'export',
+            child: ListTile(
+              dense: true,
+              contentPadding: EdgeInsets.zero,
+              leading: Icon(Icons.ios_share, size: 18),
+              title: Text('导出'),
+            ),
+          ),
+          PopupMenuItem<String>(
+            value: 'delete',
+            child: ListTile(
+              dense: true,
+              contentPadding: EdgeInsets.zero,
+              leading: Icon(Icons.delete_outline, size: 18, color: SoulForgeTheme.blood),
+              title: Text('删除', style: TextStyle(color: SoulForgeTheme.blood)),
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -822,32 +894,34 @@ class CharacterDetailDialog extends StatelessWidget {
             const Divider(height: 1),
             Padding(
               padding: const EdgeInsets.all(12),
-              child: Row(
+              // 五个按钮并排在手机宽度上会溢出（320dp 时溢出 200+px），
+              // 换成 Wrap 让它自动换行
+              child: Wrap(
+                alignment: WrapAlignment.end,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                spacing: 8,
+                runSpacing: 4,
                 children: <Widget>[
                   TextButton.icon(
                     onPressed: () => Navigator.pop(context, 'export'),
                     icon: const Icon(Icons.ios_share, size: 16),
                     label: const Text('导出'),
                   ),
-                  const Spacer(),
                   TextButton.icon(
                     onPressed: () => Navigator.pop(context, 'delete'),
                     icon: const Icon(Icons.delete_outline, size: 16, color: SoulForgeTheme.blood),
                     label: const Text('删除', style: TextStyle(color: SoulForgeTheme.blood)),
                   ),
-                  const SizedBox(width: 8),
                   OutlinedButton.icon(
                     onPressed: () => Navigator.pop(context, 'iterate'),
                     icon: const Icon(Icons.auto_fix_high, size: 16),
                     label: const Text('AI 迭代'),
                   ),
-                  const SizedBox(width: 8),
                   OutlinedButton.icon(
                     onPressed: () => Navigator.pop(context, 'edit'),
                     icon: const Icon(Icons.edit_outlined, size: 16),
                     label: const Text('编辑'),
                   ),
-                  const SizedBox(width: 8),
                   ElevatedButton.icon(
                     onPressed: () => Navigator.pop(context, 'chat'),
                     icon: const Icon(Icons.chat_bubble_outline, size: 16),
