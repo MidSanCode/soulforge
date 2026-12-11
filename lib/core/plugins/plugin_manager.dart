@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 
@@ -14,6 +15,7 @@ import 'plugin_manifest.dart';
 import 'plugin_runtime.dart';
 import 'plugin_store.dart';
 import 'quickjs_sandbox.dart';
+import 'search_plugin.dart';
 
 /// 插件管理器：管理插件的安装、启用、运行期调用。
 ///
@@ -54,6 +56,14 @@ class PluginManager extends ChangeNotifier {
   /// 已激活插件的运行时。
   final Map<String, PluginRuntime> _runtimes = <String, PluginRuntime>{};
 
+  /// 启用失败/已停用但仍保留日志的运行时。
+  ///
+  /// 为什么留着：失败那次才是用户会去点「日志」的那一次。以前
+  /// `_activate` 失败后立刻 `runtime.dispose()` 并把引用丢掉，
+  /// 于是日志恰好在这个最需要它的时刻消失——用户看到的是空白，
+  /// 只能来问我们。这里只保留日志与错误信息，沙箱已经 dispose 过。
+  final Map<String, PluginRuntime> _retired = <String, PluginRuntime>{};
+
   /// 最近一次错误（供 UI 展示）。
   String? lastError;
 
@@ -67,6 +77,26 @@ class PluginManager extends ChangeNotifier {
   Future<bool> probeRuntime() => QuickJsSandbox.probeAvailability();
 
   List<PluginManifest> get plugins => appState.pluginList;
+
+  /// 已安装数量。界面统一走这里，避免各处各算一套。
+  int get installedCount => plugins.length;
+
+  /// 已启用（开关打开）的数量。
+  ///
+  /// 和「运行中」不是一回事：启用了但运行时起不来（Web 端、缺原生库）
+  /// 依然算已启用。以前界面上只显示「N 个已安装 · M 个运行中」，
+  /// 用户看到开关全开却是 0 个运行中，很容易以为数目错了。
+  int get enabledCount => plugins.where((p) => p.enabled).length;
+
+  /// 装了但读不出来的目录（清单损坏 / 重复 id）。
+  List<PluginDirProblem> get problems => appState.pluginProblems;
+
+  /// 丢掉一个读不出来的插件目录。
+  Future<void> forgetBrokenDir(String dir) async {
+    await appState.plugins.delete(dir);
+    await appState.reloadPlugins();
+    notifyListeners();
+  }
 
   /// 已启用的插件。
   List<PluginManifest> get enabledPlugins => plugins.where((p) => p.enabled).toList();
@@ -188,11 +218,43 @@ class PluginManager extends ChangeNotifier {
       plugin.enabled = false;
       await appState.savePlugin(plugin);
       lastError = error;
+      // 这条记录很关键：`_activate` 可能压根没走到建运行时那一步
+      // （缺权限、平台不支持），那种情况下 runtime 日志是空的，
+      // 用户点「日志」又是空白。这里补一条 manager 视角的原因。
+      _noteManagerFailure(plugin.id, error);
       notifyListeners();
       return error;
     }
     notifyListeners();
     return null;
+  }
+
+  /// 记一条「管理器层面」的失败。
+  ///
+  /// 有些失败发生在运行时创建之前（缺权限、Web 端、原生库缺失），
+  /// 那时没有任何 runtime 可以承载日志。借一份「失败的运行时」来装这条
+  /// 记录，保证 `logsFor()` 不会空手而归。
+  void _noteManagerFailure(String pluginId, String message) {
+    if (_runtimes.containsKey(pluginId)) return;
+    final existing = _retired[pluginId];
+    if (existing != null) return; // _activate 已经写过更详细的了
+    final plugin = appState.pluginById(pluginId);
+    if (plugin == null) return;
+    final host = PluginHostImpl(
+      manifest: plugin,
+      appState: appState,
+      speech: speech,
+      imageGen: imageGen,
+      onNotify: onNotify,
+      onClipboardWrite: onClipboardWrite,
+      onClipboardRead: onClipboardRead,
+      iterationService: _iterationService,
+      search: search,
+    );
+    final runtime = PluginRuntime(manifest: plugin, host: host);
+    runtime.log(PluginLogLevel.error, '启用被拒', detail: message);
+    runtime.retire();
+    _retired[pluginId] = runtime;
   }
 
   /// 停用插件。
@@ -205,11 +267,75 @@ class PluginManager extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// 内置插件跟着 app 版本自动更新。
+  ///
+  /// 内置插件的文件是随代码走的，但磁盘上可能还留着老版本——用户不会想到
+  /// 「再去插件页点一次安装」才能拿到新工具（比如 v1.2.0 才有的
+  /// github_search）。这里只在版本号不同的时候重写文件；
+  /// 授权和开关状态由 `installFromFiles` 原样保留。
+  ///
+  /// 只升级**已经装过**的：没装说明用户还没要，不能替他装。
+  Future<void> upgradeBuiltinPlugins() async {
+    final files = <Map<String, dynamic>>[
+      buildSearchPluginFiles(id: 'builtin.web_search'),
+    ];
+
+    for (final entry in files) {
+      final rawJson = entry['plugin.json'];
+      if (rawJson is! String) continue;
+      Map<String, dynamic> parsed;
+      try {
+        final decoded = jsonDecode(rawJson);
+        if (decoded is! Map) continue;
+        parsed = Map<String, dynamic>.from(decoded);
+      } catch (_) {
+        continue;
+      }
+      final id = (parsed['id'] ?? '').toString();
+      final version = (parsed['version'] ?? '').toString();
+      if (id.isEmpty || version.isEmpty) continue;
+
+      final installed = plugins.where((p) => p.id == id).toList();
+      if (installed.isEmpty) continue;
+      if (installed.first.version == version) continue;
+
+      await install(entry, source: PluginSource.builtin);
+    }
+    notifyListeners();
+  }
+
   /// 启动时加载所有已启用的插件。
+  ///
+  /// **必须先探测原生库**：`activateAll` 走的是 `_activate`，而 `_activate`
+  /// 直接读 `QuickJsSandbox.isSupported`（缓存值）。`enable()` 有
+  /// `probeRuntime()` 兜底所以装完能用，但重启应用时没人探测过，
+  /// 缓存还是 null → `isSupported` 返回 false → 每个已启用插件都被判成
+  /// 「当前平台不支持 QuickJS（Web 端插件运行时不可用）」。
+  /// 表现就是「装好能用，一重启就全废」，而 dll 明明就在旁边。
   Future<void> activateAll() async {
-    for (final plugin in plugins) {
-      if (!plugin.enabled) continue;
-      if (!plugin.canEnableSafely) continue;
+    final enabled = plugins.where((p) => p.enabled && p.canEnableSafely).toList();
+    if (enabled.isEmpty) {
+      notifyListeners();
+      return;
+    }
+
+    // 探测一次（幂等）。失败也不早退：让每个插件各自报出具体原因，
+    // 用户点「日志」能看到比「平台不支持」更有用的信息。
+    final available = await probeRuntime();
+    if (!available) {
+      final why = QuickJsSandbox.availabilityError;
+      for (final plugin in enabled) {
+        _noteManagerFailure(
+          plugin.id,
+          '启动时加载失败：QuickJS 原生库不可用。\n'
+              '确认 flutter_js_plugin.dll / quickjs_c_bridge.dll 与可执行文件'
+              '在同一目录（完整构建产物里才有）。'
+              '${why.isEmpty ? "" : "\n底层报错：$why"}',
+        );
+      }
+    }
+
+    for (final plugin in enabled) {
       await _activate(plugin);
     }
     notifyListeners();
@@ -234,10 +360,16 @@ class PluginManager extends ChangeNotifier {
     final runtime = PluginRuntime(manifest: plugin, host: host);
     final ok = await runtime.activate();
     if (!ok) {
+      // 先留下日志再 dispose：失败原因全在 runtime.logs 里，
+      // 直接扔掉等于把用户唯一的线索也扔了。
+      runtime.retire();
+      _retired[plugin.id] = runtime;
       runtime.dispose();
       return runtime.lastError.isEmpty ? '插件加载失败' : runtime.lastError;
     }
     _runtimes[plugin.id] = runtime;
+    // 启用成功就把旧的失败记录清掉，免得日志里混着上一次的报错。
+    _retired.remove(plugin.id);
     return null;
   }
 
@@ -397,6 +529,19 @@ class PluginManager extends ChangeNotifier {
     return buildToolInstructionsFromSpecs(specs);
   }
 
+  /// 「临门提醒」，用第一个真实工具的名字和参数做示例。
+  ///
+  /// 用真名而不是 `工具名` 占位：占位符会被模型原样照抄，解析器认不出来。
+  String buildToolReminder() {
+    final tools = allTools;
+    if (tools.isEmpty) return '';
+    final first = tools.first.tool;
+    return buildToolReminderFromSpecs(
+      toolName: first.name,
+      paramName: first.params.isEmpty ? '' : first.params.first.name,
+    );
+  }
+
   /// 按工具名找到所属插件并执行。
   Future<PluginToolResult> invokeTool(String toolName, Map<String, dynamic> args) async {
     for (final runtime in _runtimes.values) {
@@ -414,11 +559,25 @@ class PluginManager extends ChangeNotifier {
   }
 
   /// 汇总所有插件的运行日志（调试用）。
+  ///
+  /// 优先取正在运行的运行时；插件没在跑时退回「上次失败留下的那份」，
+  /// 这样用户点「日志」总能看到东西。
   List<String> logsFor(String pluginId) {
-    final runtime = _runtimes[pluginId];
+    final runtime = _runtimes[pluginId] ?? _retired[pluginId];
     if (runtime != null) return runtime.logs;
     return const <String>[];
   }
+
+  /// 结构化日志（UI 用来分级筛选）。
+  List<PluginLogEntry> logEntriesFor(String pluginId) {
+    final runtime = _runtimes[pluginId] ?? _retired[pluginId];
+    if (runtime != null) return runtime.logEntries;
+    return const <PluginLogEntry>[];
+  }
+
+  /// 这个插件是否有可读的日志（运行中或上次失败留下的）。
+  bool hasLogsFor(String pluginId) =>
+      _runtimes.containsKey(pluginId) || _retired.containsKey(pluginId);
 
   @override
   void dispose() {
@@ -426,6 +585,8 @@ class PluginManager extends ChangeNotifier {
       runtime.dispose();
     }
     _runtimes.clear();
+    // 保留失败的运行时，但沙箱已经释放过，这里只清引用。
+    _retired.clear();
     _iterationClient.dispose();
     super.dispose();
   }

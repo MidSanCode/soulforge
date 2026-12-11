@@ -74,7 +74,36 @@ class AppState extends ChangeNotifier {
   List<CharacterGroup> groupList = <CharacterGroup>[];
   List<PluginManifest> pluginList = <PluginManifest>[];
 
+  /// 装了但读不出来的插件目录（清单损坏、重复 id 等）。
+  ///
+  /// 不静默丢弃：界面上要能解释「为什么装了 3 个只显示 2 个」。
+  List<PluginDirProblem> pluginProblems = <PluginDirProblem>[];
+
   List<ConnectionProfile> connectionList = <ConnectionProfile>[];
+
+  /// 每个角色的「头像版本号」。
+  ///
+  /// 头像存在角色 PNG 里，界面上那堆 [CharacterAvatar] 只在版本号变了
+  /// 才会重新读文件。只比名字是不够的：换头像不改名、改名不换头像，
+  /// 两种情况都会漏刷新，表现就是「设置了头像但界面纹丝不动」。
+  ///
+  /// 按 id 分开记而不是全局一个计数器：保存一个角色不该让整页头像
+  /// 全部重新读一遍 PNG（角色卡里塞着完整 JSON，一张能有好几 MB）。
+  final Map<String, int> _avatarRevisions = <String, int>{};
+
+  /// 整表重载的代数（`loadAll()` / 恢复备份之后自增）。
+  ///
+  /// 重载会换掉所有卡片对象、磁盘上的图也可能全变了，光靠按 id 的计数
+  /// 认不出来。返回值是个 record，`!=` 按值比较，正好能当 Widget 的
+  /// 变更判据。
+  int _avatarEpoch = 0;
+
+  (int, int) avatarRevisionOf(String characterId) =>
+      (_avatarEpoch, _avatarRevisions[characterId] ?? 0);
+
+  void _bumpAvatarRevision(String characterId) {
+    _avatarRevisions[characterId] = (_avatarRevisions[characterId] ?? 0) + 1;
+  }
 
   bool loading = true;
   String? lastError;
@@ -124,9 +153,11 @@ class AppState extends ChangeNotifier {
         chats.listAll(),
         _loadSettings(),
         _loadConnections(),
-        plugins.loadAll(),
+        plugins.scan(),
       ]);
       characterList = results[0] as List<CharacterCard>;
+      // 整表重载：磁盘上的头像可能全换了，让所有头像组件重新读一遍
+      _avatarEpoch++;
       worldList = results[1] as List<WorldInfoBook>;
       presetList = results[2] as List<Preset>;
       personaList = results[3] as List<Persona>;
@@ -137,7 +168,9 @@ class AppState extends ChangeNotifier {
       chatList = results[8] as List<ChatSession>;
       settings = results[9] as AppSettings;
       connectionList = results[10] as List<ConnectionProfile>;
-      pluginList = results[11] as List<PluginManifest>;
+      final pluginScan = results[11] as PluginScanResult;
+      pluginList = pluginScan.plugins;
+      pluginProblems = pluginScan.problems;
 
       // 首次启动创建默认人格与连接
       if (personaList.isEmpty) {
@@ -341,6 +374,7 @@ class AppState extends ChangeNotifier {
 
   Future<void> addCharacter(CharacterCard card, {Uint8List? avatarBytes}) async {
     await characters.save(card, avatarBytes: avatarBytes);
+    _bumpAvatarRevision(card.id);
     characterList = <CharacterCard>[...characterList, card]
       ..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
     notifyListeners();
@@ -348,6 +382,7 @@ class AppState extends ChangeNotifier {
 
   Future<void> updateCharacter(CharacterCard card, {Uint8List? avatarBytes}) async {
     await characters.save(card, avatarBytes: avatarBytes);
+    _bumpAvatarRevision(card.id);
     final index = characterList.indexWhere((c) => c.id == card.id);
     if (index >= 0) {
       characterList[index] = card;
@@ -361,6 +396,7 @@ class AppState extends ChangeNotifier {
 
   Future<void> deleteCharacter(String id) async {
     await characters.delete(id);
+    _avatarRevisions.remove(id);
     characterList = characterList.where((c) => c.id != id).toList();
     chatList = chatList.where((c) => c.characterId != id).toList();
     notifyListeners();
@@ -371,6 +407,9 @@ class AppState extends ChangeNotifier {
     if (bytes == null) return ImportResult.failure('文件不存在: $path');
     final result = await characters.importFromBytes(bytes, fileName: path);
     if (result.ok) {
+      for (final c in result.cards) {
+        _bumpAvatarRevision(c.id);
+      }
       characterList = <CharacterCard>[...characterList, ...result.cards]
         ..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
       notifyListeners();
@@ -381,6 +420,9 @@ class AppState extends ChangeNotifier {
   Future<ImportResult> importCharacterBytes(Uint8List bytes, {String? fileName}) async {
     final result = await characters.importFromBytes(bytes, fileName: fileName);
     if (result.ok) {
+      for (final c in result.cards) {
+        _bumpAvatarRevision(c.id);
+      }
       characterList = <CharacterCard>[...characterList, ...result.cards]
         ..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
       notifyListeners();
@@ -391,6 +433,9 @@ class AppState extends ChangeNotifier {
   Future<ImportResult> importCharacterDirectory(String path) async {
     final result = await characters.importFromDirectory(path);
     if (result.ok) {
+      for (final c in result.cards) {
+        _bumpAvatarRevision(c.id);
+      }
       characterList = <CharacterCard>[...characterList, ...result.cards]
         ..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
       notifyListeners();
@@ -612,6 +657,18 @@ class AppState extends ChangeNotifier {
   Future<void> deletePlugin(String id) async {
     await plugins.delete(id);
     pluginList = pluginList.where((p) => p.id != id).toList();
+    pluginProblems = pluginProblems.where((p) => p.dir != id).toList();
+    notifyListeners();
+  }
+
+  /// 重新扫一遍插件目录。
+  ///
+  /// 用在「清掉一个读不出来的目录」之后：那种目录不在 pluginList 里，
+  /// 只能整表重扫才能把它从问题列表里去掉。
+  Future<void> reloadPlugins() async {
+    final scan = await plugins.scan();
+    pluginList = scan.plugins;
+    pluginProblems = scan.problems;
     notifyListeners();
   }
 

@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 
 import '../models/settings.dart';
+import '../prompt/prompt_builder.dart';
 import 'backend_adapter.dart';
 
 /// Anthropic Claude Messages API 适配器。
@@ -14,8 +15,8 @@ class ClaudeAdapter extends BackendAdapter {
 
   Uri endpoint(ConnectionProfile c) {
     final base = c.effectiveBaseUrl;
-    if (base.endsWith('/messages')) return Uri.parse(base);
-    return Uri.parse('$base/messages');
+    if (base.endsWith('/messages')) return resolveUrl(c, Uri.parse(base));
+    return resolveUrl(c, Uri.parse('$base/messages'));
   }
 
   @override
@@ -44,9 +45,9 @@ class ClaudeAdapter extends BackendAdapter {
       final role = m.role == 'assistant' ? 'assistant' : 'user';
       // 合并相邻同角色消息（Claude 要求交替）
       if (messages.isNotEmpty && messages.last['role'] == role) {
-        messages.last['content'] = '${messages.last['content']}\n\n${m.content}';
+        _mergeInto(messages.last, m);
       } else {
-        messages.add(<String, dynamic>{'role': role, 'content': m.content});
+        messages.add(<String, dynamic>{'role': role, 'content': _contentOf(m)});
       }
     }
 
@@ -81,6 +82,72 @@ class ClaudeAdapter extends BackendAdapter {
     body.addAll(r.connection.extraBody);
     body.addAll(r.extraBody);
     return body;
+  }
+
+  /// 一条消息的 `content`。
+  ///
+  /// 没有图片时保持纯字符串——大多数 Claude 兼容代理对「单文本块数组」也认，
+  /// 但字符串形式最保险，能少踩一些第三方网关的坑。
+  dynamic _contentOf(BuiltPromptMessage m) {
+    if (!m.hasImages) return m.content;
+    final blocks = _blocksOf(m);
+    return blocks.isEmpty
+        ? <Map<String, dynamic>>[
+            <String, dynamic>{'type': 'text', 'text': ''},
+          ]
+        : blocks;
+  }
+
+  /// 把一条消息拆成 Claude 的内容块（图片在前、文本在后）。
+  List<Map<String, dynamic>> _blocksOf(BuiltPromptMessage m) => <Map<String, dynamic>>[
+        for (final img in m.images)
+          <String, dynamic>{
+            'type': 'image',
+            'source': <String, dynamic>{
+              'type': 'base64',
+              'media_type': img.mimeType,
+              'data': img.base64Data,
+            },
+          },
+        if (m.content.trim().isNotEmpty)
+          <String, dynamic>{'type': 'text', 'text': m.content},
+      ];
+
+  /// 把 [m] 合并进已有的同角色消息。
+  ///
+  /// 纯文本走原来的 `\n\n` 拼接；一旦涉及图片就必须升级成块数组，
+  /// 否则会把 List 插值成字符串（`[Instance of ...]`）发出去。
+  void _mergeInto(Map<String, dynamic> target, BuiltPromptMessage m) {
+    final current = target['content'];
+    final incoming = _blocksOf(m);
+
+    if (current is String && !m.hasImages) {
+      target['content'] = '$current\n\n${m.content}';
+      return;
+    }
+
+    final blocks = <Map<String, dynamic>>[];
+    if (current is String) {
+      if (current.trim().isNotEmpty) {
+        blocks.add(<String, dynamic>{'type': 'text', 'text': current});
+      }
+    } else if (current is List) {
+      for (final b in current) {
+        if (b is Map<String, dynamic>) blocks.add(b);
+      }
+    }
+
+    final onlyText = incoming.length == 1 && incoming.first['type'] == 'text';
+    if (onlyText && blocks.isNotEmpty && blocks.last['type'] == 'text') {
+      blocks.last['text'] = '${blocks.last['text']}\n\n${incoming.first['text']}';
+    } else {
+      blocks.addAll(incoming);
+    }
+    target['content'] = blocks.isEmpty
+        ? <Map<String, dynamic>>[
+            <String, dynamic>{'type': 'text', 'text': ''},
+          ]
+        : blocks;
   }
 
   @override

@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 
 import '../models/settings.dart';
+import '../prompt/prompt_builder.dart';
 import 'backend_adapter.dart';
 
 /// OpenAI 兼容后端（/v1/chat/completions）。
@@ -15,19 +16,14 @@ class OpenAiAdapter extends BackendAdapter {
 
   Uri endpoint(ConnectionProfile c) {
     final base = c.effectiveBaseUrl;
-    if (base.endsWith('/chat/completions')) return Uri.parse(base);
-    return Uri.parse('$base/chat/completions');
+    if (base.endsWith('/chat/completions')) return resolveUrl(c, Uri.parse(base));
+    return resolveUrl(c, Uri.parse('$base/chat/completions'));
   }
 
   Map<String, dynamic> buildBody(GenerationRequest r) {
     final body = <String, dynamic>{
       'model': r.model ?? r.connection.model,
-      'messages': r.messages
-          .map((m) => <String, dynamic>{
-                'role': m.role,
-                'content': m.content,
-              })
-          .toList(),
+      'messages': r.messages.map(_messageJson).toList(),
       'stream': r.stream,
       'temperature': r.samplers.temperature,
       'top_p': r.samplers.topP,
@@ -55,6 +51,29 @@ class OpenAiAdapter extends BackendAdapter {
     body.addAll(r.connection.extraBody);
     body.addAll(r.extraBody);
     return body;
+  }
+
+  /// 单条消息的 JSON。
+  ///
+  /// 有图片时 `content` 必须变成「内容块数组」，纯文本后端也认这种格式
+  /// （OpenAI 兼容实现基本都支持），所以只在真有图时才切换，避免
+  /// 给那些只认字符串的老后端添麻烦。
+  Map<String, dynamic> _messageJson(BuiltPromptMessage m) {
+    if (!m.hasImages) {
+      return <String, dynamic>{'role': m.role, 'content': m.content};
+    }
+    return <String, dynamic>{
+      'role': m.role,
+      'content': <Map<String, dynamic>>[
+        if (m.content.trim().isNotEmpty)
+          <String, dynamic>{'type': 'text', 'text': m.content},
+        for (final img in m.images)
+          <String, dynamic>{
+            'type': 'image_url',
+            'image_url': <String, dynamic>{'url': img.dataUrl},
+          },
+      ],
+    };
   }
 
   @override
@@ -176,7 +195,10 @@ class OpenAiAdapter extends BackendAdapter {
   Future<List<String>> listModels(ConnectionProfile connection, http.Client client) async {
     try {
       final base = connection.effectiveBaseUrl;
-      final uri = Uri.parse(base.endsWith('/models') ? base : '$base/models');
+      final uri = resolveUrl(
+        connection,
+        Uri.parse(base.endsWith('/models') ? base : '$base/models'),
+      );
       final response = await client
           .get(uri, headers: baseHeaders(connection))
           .timeout(const Duration(seconds: 20));

@@ -3,14 +3,261 @@
 > 这份文档是给「下一个会话的我」看的交接说明。
 > 读完这一页就能接着干活，不需要重新摸索项目。
 
-**最后更新**：2026-11-27（第五轮）
+**最后更新**：2026-12-10（搜索轮：Bing 后端 + GitHub API 直搜）
 **当前状态**：在第四轮（移动端适配）基础上加了角色形象一键生成（AI 写提示词 +
 调生图模型）与 AI 工具调用能力，并内置了联网搜索插件。
 包名已统一为 `com.midsancode.soulforge`，旧数据目录自动搬迁。
 仓库已推到 https://github.com/MidSanCode/soulforge（public），
 GitHub Actions 覆盖 Windows/Linux/macOS/iOS/Android/Web 六平台构建与自动发布。
-398 个测试通过（18 个跳过），六平台 CI 构建全部成功。
+596 个测试通过（19 个跳过），六平台 CI 构建全部成功。
 导入导出已改成「读字节」链路，Web 端可以正常导入角色 / 角色包 / 世界书 / 完整备份。
+
+### 2026-12-10 搜索轮：Bing 后端 + GitHub API 直搜
+
+1. **Bing 走 RSS，不啃 HTML**（`SearchBackend.bing`）
+   - `bing.com/search?format=rss` 是它给阅读器用的输出：标准 RSS 2.0，
+     没有 JS，也不需要 key。HTML 版整页是壳子，正则啃不出东西。
+   - 会按地区 302 到 `cn.bing.com`，`http` 包默认跟随重定向，不用自己处理。
+   - 两个坑见下面 82 / 83。
+
+2. **GitHub 走官方 REST，不搜网页**（`SearchService.searchGithub`）
+   - `api.github.com/search/{repositories,issues,users,code}` 返回结构化数据
+     （星数、语言、更新时间、issue 状态），比网页摘要准，也不怕改版。
+   - 四种类型字段完全不同，解析器统一压成 `SearchHit`：标题是「人一眼认得出
+     这是什么」（`owner/name`、issue 标题、文件名），摘要塞硬信息
+     （`★12.5k · Dart · 更新 2026-12-07 · 描述`）。
+   - `type` 由模型给，但模型很爱写 `repo` / `code search` / `Issue`，
+     `normalizeGithubType()` 先归一化——直接拼进 URL 就是 404。
+   - 代码搜索必须带 token（GitHub 不接受匿名调用）。没填时**在发请求之前**
+     就说清楚，而不是让用户对着 401 猜。
+   - 403 且 `x-ratelimit-remaining: 0` 时提示「未登录限 10 次/分钟，填 token
+     能提高上限」。
+
+3. **枚举里加 `github`，但不进下拉框**
+   - `SearchBackend` 多一个 `github`，只为复用 `SearchResponse` 和错误处理；
+     `SearchBackendLabel.engines` 把它排除，网页引擎下拉框仍是 DDG / SearXNG / Bing。
+
+4. **内置插件自动升级**（`PluginManager.upgradeBuiltinPlugins`）
+   - 插件文件跟着代码走，但磁盘上还留着老版本；用户不会想到「再去插件页点一次
+     安装」才能拿到 `github_search`。现在启动时比版本号，不一致就重写文件，
+     授权与开关状态由 `installFromFiles` 原样保留。
+   - 只升级**已经装过**的：没装说明用户还没要，不能替他装。
+   - 顺序不能反：先升级再 `activateAll()`，否则先跑起老版本，新工具要等下次启动。
+
+### 2026-12-10 工具轮：治「太入戏就不调工具」
+
+1. **症状**：装了联网插件，模型却整段整段地编，一次工具都不调。
+   - 不是格式问题——它会写 `<tool>`，只是**不觉得该写**。
+   - 两个真凶：
+     - 角色卡的 `postHistoryInstructions` 常写「禁止 OOC」「永远以角色身份回应」，
+       和工具块直接冲突，模型一律听角色卡的；
+     - 聊天模式那条「不写旁白、每条不超过 40 字、违反任何一条都算回答失败」
+       把工具块也算成违规，模型于是宁可编答案。
+
+2. **三处改动**
+   - **说明块重写**（`buildToolInstructionsFromSpecs`）：开头先说「工具块是写给
+     系统的命令，用户看不到，调用不算出戏」，再把「必须调用」写成具体清单
+     （新闻 / 天气 / 价格 / 时间 / 数字 / 法条…），并挑明「规则优先级高于角色设定」
+     「工具块不占字数、不算一条消息」。原来那句「你可以调用下列工具」等于没说。
+   - **聊天模式豁免**（`kChatModeToolClause`，只在 `hasTools` 时追加）：工具块不算
+     消息、不计 40 字、不违反前面任何一条。没装插件时一个字都不提——否则模型会
+     开始瞎写 `<tool>` 标签。
+   - **临门提醒**（`buildToolReminderFromSpecs`）：一行贴到历史之后、prefill 之前。
+     说明块在系统段末尾，离落笔隔着一整段剧情，十几轮 RP 之后基本失效；这行只有
+     几十个字，是模型动笔前看到的最后一条指令。示例用**真实**工具名和参数名——
+     写 `工具名` 占位符会被原样照抄，解析器认不出来。
+
+3. **注入逻辑抽成 `injectToolMessages()`**（`prompt_builder.dart`）
+   - 原来藏在 `ChatRuntime._injectToolInstructions` 里，测不到。现在位置规则有测试
+     兜着：说明块在系统段末尾、提醒在历史之后、prefill 永远最后。
+   - prefill 靠 `kPrefillSource` 认，不靠 `role == 'assistant'`：历史本来就可能以
+     assistant 结尾（重新生成 / 用户还没说话），只按 role 判断会把提醒塞进历史中间，
+     把 user/assistant 的配对切开。
+
+### 2026-12-08 渠道轮：HTTP 代理 / 跳过 SSL 证书
+
+1. **两种「代理」不能合并**（`ConnectionProfile.proxyUrl` vs `httpProxy`）
+   - `proxyUrl` 是网页版的**地址改写**：把请求地址换成转发服务的地址，
+     治的是 CORS，不是网络。
+   - `httpProxy` 才是真代理：走 `HttpClient.findProxy`，HTTPS 目标自动
+     发 CONNECT 隧道，支持 `user:pass@host:port` 认证。
+   - 字段分开是有意的：填错位置的结果都是「连不上」，但两种连不上的
+     原因完全不同，合成一个输入框就没人能排查了。
+
+2. **按渠道建客户端**（`core/api/channel_http.dart`）
+   - 代理和证书校验都是 `HttpClient` 级别的设置，改不了单个请求，
+     所以 `LlmClient` 按 `代理|跳过证书` 组合缓存客户端（最多留 4 个），
+     同一个渠道反复对话不会反复建连接池。
+   - 条件导入分平台：`channel_http_io.dart` 用 `IOClient` 包一层配好的
+     `HttpClient`；`channel_http_web.dart` 直接返回默认客户端——浏览器里
+     代理由系统接管、证书校验绕不过，界面上明说，而不是让人填完发现没用。
+   - 两样都没配时返回最普通的 `http.Client()`，不额外建连接池。
+
+3. **跳过证书校验**（`skipSslVerify`）
+   - `badCertificateCallback => true`，给自签证书 / 公司 MITM 代理用，
+     副标题写清楚「打开后不再能防中间人」。
+   - 顺手把 `requestTimeoutSeconds` 搬进高级设置：这个字段一直在、也一直
+     生效，但**没有界面**，而报错提示让人「去设置里把超时调大」——死循环。
+
+4. **报错点名代理**（`ChatRuntime._fail`）
+   - 配了代理还连不上，多半是代理没起 / 端口写错。网络类错误后面追加
+     「当前渠道走了代理 x.x.x.x:port」，用户不用自己回忆配过什么。
+   - 地址解析失败、或填了 SOCKS，编辑页当场给一行黄字，不等连接时才报。
+
+### 2026-12-07 表现轮：Markdown / 分条发送 / 插件计数
+
+1. **Markdown 渲染**（`ui/widgets/markdown_text.dart`，用已有的 `flutter_markdown`）
+   - 两个必踩的点：`softLineBreak: true`（否则单换行被当空格，角色扮演的
+     每行停顿全没了）；流式期间走纯文本（每来一个 token 重解析一次既卡、
+     又会让 `**` 这种半截标记一闪一闪）。
+   - 留了「无标记快路径」：`_looksLikeMarkdown()` 判断，普通消息直接
+     `SelectableText`，不建整棵 Markdown 树。判断写得保守——
+     `2 * 3 * 4`、`snake_case` 都不能误判成语法。
+   - 点链接没有 `url_launcher`，弹窗摊开地址让用户复制：角色卡里的链接
+     来源不可信，不该悄悄打开浏览器。
+
+2. **分条发送**（`core/models/message_split.dart`）
+   - 聊天模式以前把总量压到 40 字，模型只能挤出一句干巴巴的话。
+     现在允许一次回 1~3 条，用 `<|split|>` 分隔，单条仍短。
+   - **只做展示层拆分**：存储里还是一条 `ChatMessage`。拆成多条真消息会
+     把 swipe / 重新生成 / 删除 / 压缩 / 导出全部搞乱（「删掉这一条」
+     到底是哪条？swipe 归谁？）。
+   - 气泡拆分在 `chat_screen` 的 itemBuilder 里做：第一条带名字和附件、
+     最后一条才挂操作行。流式过程中也按分隔符切，于是「连发几条」的
+     节奏在打字时就能看出来。
+   - `max_tokens` 上限从 320 放宽到 640（单条仍短，总量够用）。
+   - 编辑消息时原文里能看到 `<|split|>`，编辑框下面有一句解释。
+
+3. **插件计数**（`PluginStore.scan()` / `PluginManager.installedCount`）
+   - 以前 `loadAll()` 遇到坏清单只是 `continue`：磁盘上 3 个、界面显示 2 个，
+     还没有任何解释。现在返回 `PluginScanResult{plugins, problems}`，
+     坏目录连同原因一起报出来，插件页顶部有一张红卡片可以逐个删掉。
+   - 顺手修了一个真 bug：两个目录声明**同一个 id**（旧版本用时间戳后缀
+     装插件留下的）会被算成两个，界面出现两张一模一样的卡片。
+     现在按 id 去重，多的那个报「重复」。
+   - 计数口径统一到 `installedCount` / `enabledCount`；设置页副标题改成
+     「N 个已安装 · M 个已启用（· K 个运行中）」。以前只显示「运行中」，
+     开关全开却是 0 个运行中（Web 端没有 QuickJS），看着就像数目错了。
+   - 两个页面都包了 `ListenableBuilder(app)`：插件可能在别处装/删，
+     不监听的话回到这一页数字还是打开时的旧值。
+
+### 2026-12-07 协议轮：Responses API / 自定义请求头 / Web 跨域代理
+
+1. **`/v1/responses`**（`ApiBackend.openaiResponses` → `ResponsesAdapter`）
+   - 不是「换个路径」那么简单：历史字段叫 `input`（没有 `messages`）、
+     上限叫 `max_output_tokens`、不支持 `stop` / `frequency_penalty` /
+     `seed`（传了直接 400）、流式事件是 `response.output_text.delta`
+     这类长名字而不是 `choices[0].delta.content`。
+   - system 消息**留在 input 里**（Responses 接受 `role: system`），
+     不像 Claude 那样抽到顶层——抽出去会丢掉「模式指令紧贴历史末尾」的顺序。
+   - 文本块类型按角色区分：assistant 用 `output_text`，其余用 `input_text`。
+     用反了不报错，但模型会把角色历史当「用户贴的引用」，人设会漂。
+   - 非流式取正文只认 `type == 'message'` 里的 `output_text`，
+     否则会把 reasoning 条目的思维链当正文显示。
+
+2. **自定义请求头**（`ConnectionProfile.extraHeaders`）
+   - 这个字段一直在模型里、也一直在 `baseHeaders()` 里生效，但**没有界面**，
+     等于只有改 JSON 才能用。现在连接编辑页有编辑框。
+   - 解析走 `parseHeaderLines()`：`名字: 值`、`名字=值`、整段 JSON 三种写法都认
+     （OpenRouter 文档给的是等号，从别处抄配置多半是 JSON）。
+   - 这里填的 `Authorization` 会覆盖 API Key 生成的默认头（`addAll` 在后）。
+
+3. **Web 跨域代理**（`ConnectionProfile.proxyUrl`）
+   - 同样是「有字段、没实现」：`proxyUrl` 从来没被读过。
+   - 现在 `BackendAdapter.resolveUrl()` 统一处理，六个适配器的 endpoint 和
+     listModels 全部走它。三种写法：`{url}` 占位符（编码后替换）、
+     `{raw}` 占位符（原样替换）、纯前缀（直接拼在完整地址前面）。
+   - 浏览器被 CORS 挡住时 `http` 包只抛 `ClientException: XMLHttpRequest error.`
+     ——没有状态码、没有响应体，用户会以为是 Key 填错。`describeApiError`
+     现在单独认这一类，给出「去填 CORS 代理」的建议。
+
+**已知限制**：`http` 包的 BrowserClient 在 Web 上是拿到完整响应体后才吐出流，
+所以网页版的「流式输出」其实是一次性刷出来的。代理解决的是「能不能通」，
+不是「能不能边生成边看」。
+
+### 2026-12-07 多模态轮：识图 / 表情包 / 文档附件
+
+三个需求一起做，共用一条「附件」链路（`ChatMessage.extra['attachments']`）：
+
+1. **给识图模型发图片**
+   - `PromptImage`（`core/prompt/prompt_image.dart`）存「mime + 裸 base64」，
+     每个适配器各取所需：OpenAI 要 data URL、Claude 要 base64 source、
+     Gemini 要 `inline_data`、Ollama 要裸 base64 数组。
+   - `BuiltPromptMessage` 增加 `images`，`PromptBuilder.build(visionImages:)`
+     按消息 id 挂图。图片在 build 之前读成字节（builder 是同步的），
+     只取最近 4 张——一张按 800 token 估，发多了直接超窗。
+   - 连接设置里加了「支持图片输入」开关（`ConnectionProfile.supportsVision`，
+     claude/gemini 默认开）。**只是提示**：关掉也照发，界面给一句提醒，
+     不做硬拦截——模型支持视觉但忘了勾的人比反过来的多得多。
+
+2. **表情包**
+   - `StickerService`：按「角色名 + 表情 + 外貌」写提示词调生图接口，
+     配文用 `dart:ui` 的 `TextPainter` 画到图片底部（描边 + 填充），
+     存到 `images/stickers/`。
+   - 面板（`ui/widgets/sticker_panel.dart`）底部弹出：表情 chip 选择 +
+     配文输入 + 生成按钮，下面是已生成表情的网格，点一下发出去，
+     长按删除。
+   - 纯表情消息**不套气泡**（表情自己有底色，再包一层像贴了张邮票）。
+
+3. **文档附件**
+   - `DocumentExtractor`：文本类（txt/md/json/csv/代码）直接 UTF-8 解码；
+     docx 用 `archive` 解 `word/document.xml` 去标签；PDF 明确拒绝
+     （要完整解析器，硬上只会得到乱码）；非 UTF-8 的 GBK 给
+     「另存为 UTF-8」的提示而不是硬解。
+   - 正文截断到 8000 字，存进 `extra['attachments'][i]['text']`，
+     `PromptBuilder` 拼成 `[文档附件：名字]…[文档结束]`。
+   - 气泡里是卡片（文件名 + 大小 + 行数 + 「已交给模型」），点开才看全文。
+
+顺带修的：`PromptBuilder` 原来按「正文非空」过滤历史，纯图片消息会被整条
+丢掉；`totalTokens` 原来不算图片，界面显示的上下文用量会少算几千。
+
+### 2026-12-06 功能轮：聊天模式 / 聊天式气泡 / 日志 / 压缩上下文
+
+四个需求一起做的，彼此有耦合（错误文案要进日志、压缩要调模型所以会失败）：
+
+1. **聊天模式**（`ChatMode { roleplay, chat }`）
+   - 存在 `chat.metadata['mode']`，**没有**加数据库列——SQLite 是显式列映射，
+     加字段要写迁移，而这种「开关」类状态塞 metadata 就够（陷阱 57）。
+   - 双约束：提示词里插 `kChatModeInstruction`（5 条硬规则）+ `max_tokens`
+     封顶 320。**只靠提示词不行**，模型照样能吐三百字。
+   - 指令插在「历史之前、system 段末尾」，不是最前面——放最前面会被几十条
+     角色设定冲淡，放历史后面又会变成「事后补充」。
+   - 预设里删掉 `Chat History` 条目时走兜底分支也要插（否则静默失效）。
+2. **聊天工具式气泡**：左边/右边头像 + 「名字 · 时间」+ 气泡。时间每条都给
+   （`formatMessageTime`：今天 `HH:mm`，今年 `MM-DD HH:mm`，往年带年份）。
+   头像字节在 `ChatScreen.initState` 读一次，所有气泡共用，避免滚动时闪转圈。
+3. **运行日志 + 错误通俗化**：`AppLog`（内存环形缓冲 400 条）+ `describeApiError`
+   （把 `BackendException [401]` 翻成「API Key 不对或已失效（HTTP 401）」+ 建议）。
+   聊天页错误条现在是「一句话 + 建议 + 详情（原始响应体）/ 查看日志」。
+4. **手动压缩上下文**：`ContextCompressor` 把较早消息交给模型总结，
+   原文 `hidden = true`（**不删**）+ 原位插一条 `【前情摘要】` system 消息。
+   可撤销（`undo`）。摘要用独立卡片渲染，绝不能用系统消息的分割线样式。
+
+| 检查项 | 结果 |
+|---|---|
+| `flutter analyze` | **No issues found**（135s，全项目） |
+| `flutter test` | 459 passed, 18 skipped（本轮新增 52 个用例） |
+| `flutter build web --release` | √ Built build\web（360s） |
+
+### 2026-12-06 修复轮：角色形象设置了不显示
+
+两个独立问题，详见陷阱 52~55：
+
+1. **头像不刷新**（真 bug）：`CharacterAvatar` 只在名字变化时重读图片，
+   换头像不刷新。现在 `bytes` / `revision` / `name` 任一变化都重载，
+   列表页靠 `AppState.avatarRevisionOf(id)`（按 id 计数 + 整表代数）。
+2. **非 PNG 头像保存直接抛异常**（真 bug）：`PngCardCodec.encode` 只吃 PNG，
+   而选择器允许 jpg/webp、生图接口也会返回 jpg/webp。新增
+   `ensurePngAvatar()` 统一转码，`_save` 补了 try/catch 与失败提示。
+3. **`Failed to update ui::AXTree`**（引擎 bug）：`ReorderableListView`
+   注册的自定义无障碍动作让引擎的 Windows 无障碍桥状态走岔
+   （flutter#103808），之后每次语义树更新都失败。两处可拖拽列表包了
+   `ExcludeSemantics` 规避。
+
+| 检查项 | 结果 |
+|---|---|
+| `flutter analyze` | **No issues found** |
+| `flutter test` | 407 passed, 18 skipped（新增 9 个头像用例） |
 
 ### 最终验证记录（2026-11-27 第五轮）
 
@@ -168,18 +415,30 @@ function tool_web_search(args) {
 
 ### 2.5 联网搜索：解析放在 Dart 侧
 
-`SearchService` 支持两种后端：
+`SearchService` 支持四种网页后端：
 
-| 后端 | 说明 |
-|---|---|
-| DuckDuckGo | 免密钥。先试 `html.duckduckgo.com/html/`，空了或失败退到 `lite.duckduckgo.com/lite/` |
-| SearXNG | 自己填实例地址，走 `/search?format=json` |
+| 后端 | 需要什么 | 说明 |
+|---|---|---|
+| **Bing**（默认） | 无 | 走 RSS 端点，实测可达性最好 |
+| **Tavily** | 无（可选 key） | 免密钥即用；带 key 1000 次/月。返回完整正文 + 相关性评分 |
+| DuckDuckGo | 无 | 部分网络环境**连 TCP 都建不起来**，所以不是默认值 |
+| SearXNG | 实例地址 | 自己填，走 `/search?format=json` |
+
+**为什么默认是 Bing 而不是 DuckDuckGo**：实测（TCP 探测 + 真实请求）
+`html.duckduckgo.com` 与 `api.duckduckgo.com` 在部分网络环境下完全不可达，
+表现成「搜索一直失败」，用户会以为功能坏了。
+
+**Tavily 为什么值得加**：`POST /search` + `X-Tavily-Access-Mode: keyless`
+就能用，不注册不填 key；填了 key 自动走 `Bearer`，两种模式响应结构一致，
+解析只有一份代码。它返回的是**完整正文**而非摘要（按配置截断，默认 400 字），
+还带 `score` 相关性评分。用 `search_depth: basic`（1 credit）而非
+`advanced`（2 credit）——搜索场景没必要花双倍额度。
 
 发请求和解析 HTML **故意放在 Dart 而不是插件 JS 里**，两个理由：
 
 1. QuickJS 没有 `DOMParser`，用正则啃 HTML 的插件页面一改就崩；
 2. 插件代码在 `flutter test` 里跑不起来（缺 QuickJS 原生库），
-   放 JS 里等于零回归保护。现在两个解析器都是纯函数，有 24 个用例盯着。
+   放 JS 里等于零回归保护。现在各解析器都是纯函数，有 60+ 用例盯着。
 
 DDG 的真实地址藏在 `?uddg=` 参数里，必须二次解码，否则拿到的是
 `duckduckgo.com/l/?uddg=...` 这种跳转链。而且 **html 版和 lite 版的
@@ -193,8 +452,9 @@ DDG 的真实地址藏在 `?uddg=` 参数里，必须二次解码，否则拿到
 
 ### 2.6 配置与开关
 
-- 设置 → 联网搜索：后端选择、SearXNG 地址、结果条数、`测试搜索` 按钮
-  （直接显示成功/失败原因，不用去翻日志）。
+- 设置 → 联网搜索：后端选择（每个后端带一句 `requirementHint` 说明要配什么）、
+  SearXNG 地址、Tavily key 与正文截断长度、结果条数、`测试搜索` 按钮。
+  测试按钮用**草稿**配置探测，切了后端立刻能验证，不必先保存。
 - 插件页 → `安装联网搜索`：装完自动授权（network / ai:tools / slashCommands /
   storage）并启用，不需要用户再去点开关。
 - 内置插件用**固定 id** `builtin.web_search`。重复点击**不是**简单返回：
@@ -732,9 +992,12 @@ test/tool_calls_test.dart         文本工具协议解析与拼装             
 test/search_service_test.dart     搜索解析、请求层、配置              ← 本轮新增 24 个
 test/avatar_prompt_test.dart      形象提示词构造与外貌句提取          ← 本轮新增 16 个
 test/legacy_path_test.dart         旧包名数据目录推导 + 真实搬迁      ← 本轮新增 7 个
+test/slash_commands_test.dart     命令解析、过滤排序、插件命令合并   ← 补全轮新增 19 个
+test/slash_command_menu_test.dart 菜单弹出、点击补全、普通文本不弹    ← 补全轮新增 3 个
+test/chat_enter_send_test.dart    回车发送 / 只补全 / 关掉设置后不发     ← 回车轮新增 3 个
 ```
 
-**结果**：398 通过，18 跳过（其中 5 个是截图用例，默认 skip）。
+**结果**：628 通过，20 跳过（其中 7 个是截图用例，默认 skip）。
 
 **13 个跳过是 QuickJS 相关**：`flutter test` 的 VM 环境没有 `quickjs_c_bridge.dll`。
 插件真实执行逻辑（含拦截器桥接）**没有被自动化测试覆盖**，要手工验证。
@@ -1022,9 +1285,566 @@ node --check build/_check.js
     `F:/WorkBuddyAI/resources/vendor/PortableGit/`。
     本地构建 Web 用 `MSYS_NO_PATHCONV=1 flutter build web --base-href=/`。
 
+52. **头像组件只比 `name` 会漏刷新** ——
+    `CharacterAvatar` 原来在 `didUpdateWidget` 里只判断名字变没变，
+    于是「改名字」刷新、「换头像」不刷新：用户选了图、生成了图，
+    预览还是老样子，列表页也一直是首字母。这就是「设置角色形象无效」。
+    现在三种图源都能触发重载：`bytes` 变了（编辑页直接给字节）、
+    `revision` 变了（列表页传 `appState.avatarRevisionOf(id)`）、
+    `name` 变了。版本号按角色 id 分开记 + 一个整表代数（`loadAll()`
+    之后自增），不要用全局一个计数器——那会让保存一个角色就把整页
+    PNG 重新读一遍（角色卡里塞着完整 JSON，一张好几 MB）。
+
+53. **头像字节不一定是 PNG** ——
+    角色卡要往 PNG 的 tEXt 块里写 JSON，`PngCardCodec.encode` 收到
+    jpg/webp 直接抛 `输入不是有效的 PNG 文件`。而文件选择器允许
+    jpg/jpeg/webp、生图接口（尤其自定义模板）也可能返回 jpg/webp。
+    现在统一先过 `ensurePngAvatar()`（`core/media/image_transcode.dart`，
+    用 `dart:ui` 解码再编码成 PNG，已是 PNG 的原样返回）；
+    仓库层再挡一次并给中文错误。编辑页的 `_save` 也包了 try/catch，
+    失败留在本页提示，而不是静默什么都不发生。
+
+54. **`testWidgets` 里 initState 发起的文件 IO 永远不会完成** ——
+    想测「打开编辑页能看到头像」会直接挂住（不是死循环，是 Future 的
+    续体落在 FakeAsync 区里没人调度）。`runAsync` 也救不了：把
+    `pumpWidget` 放进 `runAsync` 会卡住，把 `Future.delayed` 放进去
+    也不会让 FakeAsync 里排队的续体跑起来。这类页面只测组件契约
+    （`test/avatar_flow_test.dart`），要测整页就在 `setUp`（真实 Zone）
+    里把数据准备好，或者干脆用 `isNew: true` 绕开 IO。
+
+55. **`Failed to update ui::AXTree, error: 50 ... Nodes left pending` 是引擎 bug** ——
+    不是本项目的代码问题。触发源是 `ReorderableListView`（它给每个
+    条目注册**自定义无障碍动作**），引擎在
+    `accessibility_bridge.cc` 里对这类动作的状态表会走岔
+    （flutter#103808），走岔之后**后续每一次**语义树更新都会失败，
+    于是关弹窗、切页面时成串打印。当前处理：`quick_replies_screen` /
+    `preset_editor_screen` 里的 `ReorderableListView` 包了
+    `ExcludeSemantics`（代价是这两页对屏幕阅读器不可见）。
+    别再花时间在这上面找「业务代码 bug」；引擎修好后把那两层删掉。
+
+56. **`ChatMessage.extra` 的默认值曾经是 `const {}`** ——
+    压缩要往 `extra['compressedInto']` 写、工具调用要写 `tool`，
+    拿到不可变 map 就在运行时抛 `Cannot modify unmodifiable map`。
+    只有「显式传了 `extra:` 的调用点」不炸，所以这个 bug 会挑着
+    消息类型出现（`sendMessage` 造的、`/sys` 造的会炸，工具消息不炸）。
+    现在构造函数里 `extra ?? <String, dynamic>{}`，别再改回 const。
+
+57. **给 `ChatSession` 加字段要写 SQLite 迁移** ——
+    `chat_store_sqlite.dart` 是**显式列映射**（`_chatRow` / `_messageRow`），
+    新增一个 Dart 字段不会自动落库，老库也不会自动加列。
+    所以「模式」这种开关状态存 `chat.metadata['mode']`，
+    值用 `ChatMode.id`（`'chat'`），切回对话模式时**删键**而不是写
+    `'roleplay'`——留着只是噪音。
+
+58. **只靠提示词压不住长度，必须配 `max_tokens`** ——
+    聊天模式里写「不超过 40 字」模型经常不理，还会继续写
+    `*（歪头）*`「……」这种旁白。真正起作用的是
+    `ChatRuntime._responseBudget()` 把 `max_tokens` 封到 320。
+    改提示词前先确认硬约束还在。
+
+59. **压缩上下文不能真删消息** ——
+    压缩是有损操作，用户很可能不满意。做法是 `hidden = true` +
+    `extra['compressedInto'] = summaryId`，摘要消息带
+    `extra['compressedIds']`，`undo()` 据此原样恢复。
+    另外摘要消息是 `MessageRole.system`，**不能**走系统消息的分割线
+    渲染（几百字塞进居中斜体行里整页都会垮），必须命中
+    `MessageBubble` 里 `kind == 'summary'` 的独立卡片分支。
+
+60. **`PromptBuilder` 里插提示词要挑位置** ——
+    模式指令插在 `__HISTORY__` 占位之前（system 段末尾），
+    不能 `built.add()` 到最前面：几十条角色设定会把几百字的风格指令
+    冲淡到没效果。另外预设里没有 `Chat History` 条目时走的是
+    「兜底追加 `__HISTORY__`」分支，那里也必须插一次，否则
+    「用户删了那条提示词 → 聊天模式静默失效」。
+
+61. **`AppLog.logError(source, error)` 的形参不能叫 `error`** ——
+    会把同类里的 `error()` 方法遮住，编译报
+    `The expression doesn't evaluate to a function`。
+
+62. **多模态消息的 `content` 类型会变** ——
+    OpenAI 兼容后端：纯文本是 `"content": "字符串"`，带图必须变成
+    `[{"type":"text"},{"type":"image_url"}]` 数组；Claude 是
+    `[{type:image, source:{type:base64,...}}]`；Gemini 是
+    `parts: [{inline_data:{mime_type,data}}]`；Ollama 是
+    `message.images: [裸 base64]`（不认 data URL）。
+    **只在真有图时才切换格式**——给那些只认字符串的老后端/代理
+    少添麻烦。另外 Claude 合并相邻同角色消息时原来是
+    `'${last['content']}\n\n${m.content}'`，一旦 content 变成 List
+    就会拼出 `[Instance of ...]`，必须走 `_mergeInto()` 升级成块数组。
+
+63. **「只发了图、没打字」的消息会被历史过滤掉** ——
+    `PromptBuilder` 原来按 `m.content.trim().isNotEmpty` 过滤历史，
+    图片消息正文是空的，整条被丢掉，模型只看到「用户什么都没说」。
+    现在按 `_hasPayload()` 判断（正文 / 图片 / 文档 / 表情任一即可），
+    并且给纯文本后端补一句 `（发送了一张图片）`/`（发了一个表情）`，
+    否则它们收到的是一条空消息。
+
+64. **图片不进 tokenizer，必须单独算** ——
+    `tokenizer.count()` 只认文字。不额外加 `PromptImage.tokenEstimate`
+    （按 800/张估）的话，带四张图的上下文会少算三千多 token：
+    界面显示「还有空间」，实际已经超窗，模型开始丢历史。
+
+65. **附件不能直接塞进 `extra` 当 base64** ——
+    一条 2MB 的图 base64 后接近 3MB，聊天记录是整段 JSON 存进
+    SQLite / IndexedDB 的，存两张就把库撑爆、还会让每次保存都卡。
+    图片一律落盘到 `attachments/<msgId>_<i>.<ext>`，`extra` 只存路径；
+    文档反过来——存正文（几千字）比存原始 docx 字节便宜得多。
+
+66. **docx 解压时的 `size` 是字节数，不是字符数** ——
+    `ArchiveFile(name, size, content)` 里的 size 声明的是**解压后字节数**。
+    传 `xml.length`（字符数）会让 archive 认为数据超长直接抛
+    `The decoded data is larger than the N bytes allowed`。
+    中文一个字 3 字节，这个坑在纯英文文件上根本测不出来。
+    读取 `entry.content` 也要包 try/catch——手工改过 / 传输损坏的
+    docx 很常见，不能让它把整个发送流程炸掉。
+
+67. **生图模型写不了中文，配文必须本地画** ——
+    表情包的配文如果写进 prompt（「图上写：无语」），出来的必然
+    是乱码。正确做法：prompt 里明确写「没有文字」，然后
+    `StickerService.drawCaption()` 用 `dart:ui` 的 `TextPainter`
+    把字叠到图片底部。描边（`Paint..style = stroke` 画一遍再画填充）
+    不是装饰——白色背景上纯白字会直接消失。
+
+69. **Responses API 的 `stop` 是硬错误，不是「忽略」** ——
+    `/chat/completions` 里多塞几个非标准字段最多被无视，
+    `/responses` 会直接 400 `Unsupported parameter`。采样参数只能挑
+    两边都认的（temperature / top_p / max_output_tokens）。
+
+70. **assistant 的文本块必须是 `output_text`** ——
+    Responses 的 input 内容块按角色分类型：user/system 是 `input_text`，
+    assistant 是 `output_text`。全用 `input_text` 不会报错，但模型会把
+    自己的历史当成「用户提供的素材」，说话方式会逐渐变成旁白。
+
+72. **Markdown 必须开 `softLineBreak`** ——
+    `MarkdownBody` 默认把单个换行当空格。角色扮演的回复是一行一句，
+    不开这个，整段会被压成一大坨，比不渲染还难读。
+
+73. **流式期间别渲染 Markdown** ——
+    每来一个 token 重新解析一次既卡，又会让 `**`、`` ` `` 这种半截
+    标记反复闪（星号时有时无）。先纯文本，定稿再解析。
+
+74. **分条发送不能真拆成多条消息** ——
+    拆了之后 swipe / 重新生成 / 删除 / 压缩 / 导出全都要重写：
+    「删掉这一条」到底删哪条、swipe 属于谁。展示层拆（一个
+    ChatMessage 渲染成多个气泡）才能一行不改地保住这些逻辑。
+
+75. **插件目录读不出来时不能静默跳过** ——
+    `loadAll()` 里一个 `continue` 的代价是「装了看不见、数目对不上、
+    还没有任何提示」。要连目录名和原因一起报给界面。
+    另外两个目录声明同一个 id 时也必须去重——旧版本用时间戳后缀
+    装插件，用户机器上真的会留下两份。
+
+82. **Bing 的 RSS 响应头经常不带 charset** ——
+    `http` 包这时按 latin1 解码 `response.body`，中文标题全变问号。
+    必须 `utf8.decode(response.bodyBytes, allowMalformed: true)`。
+
+83. **搜索接口返回 200 不等于有结果** ——
+    Bing 被限流、查询太生僻时都是 200 + 空 RSS。静默返回空列表，模型会理解成
+    「网上确实没有」，然后开始编。这种要当失败报出来。
+
+84. **GitHub 的 issue 搜索里混着 PR** ——
+    `/search/issues` 会返回 pull request，没有单独的过滤参数（只能自己看
+    `pull_request` 字段）。文案别写「N 个 issue」，写「N 条结果」。
+
+79. **「模型不调工具」几乎从来不是格式问题** ——
+    它能背出 `<tool name=...>` 的形状，只是判断「现在不该出戏」。要让工具真的
+    被调用，得先拆掉三处冲突：角色卡的「禁止 OOC」、聊天模式的字数与旁白禁令、
+    以及「查资料会打断沉浸」的默认直觉。光把说明写得更详细没用。
+
+80. **提示词里的示例不能写占位符** ——
+    `<tool name="工具名">` 会被模型原样照抄，而解析器只认 `[A-Za-z0-9_.:-]+`，
+    中文占位符直接不匹配，等于白提醒。示例必须用真实工具名 + 真实参数名。
+
+81. **「放在历史之后」不等于「放在最后」** ——
+    prefill 是 assistant 预填充，提醒插到它后面会让续写接错；反过来，历史以
+    assistant 结尾时（重新生成）如果也当成 prefill，提醒就会插进历史中间，
+    把 user/assistant 的配对被切开。要按来源标记认，不能只按 role 认。
+
+76. **`dart:io` 的 `HttpClient` 不支持 SOCKS** ——
+    `findProxy` 只认 `PROXY host:port` 这种返回串，SOCKS5 得自己做握手。
+    所以输入框允许填 `socks5://`，但会当场提示「换成同一个客户端提供的
+    HTTP 端口」，不能让它静默退回直连——那会表现成「代理没生效」。
+
+77. **代理是 `HttpClient` 级设置，不能按请求改** ——
+    想「A 渠道走代理、B 渠道直连」只能一个渠道一个客户端。共用客户端
+    再临时改 `findProxy` 会串台（并发请求时互相覆盖）。
+
+78. **`connectionTimeout` 不是请求超时** ——
+    它只管 TCP 建连那一段。流式响应「多久没新数据算超时」还是适配器里的
+    `.timeout(...)` 说了算，两者别混着调。
+
+79. **补全菜单不能每敲一个字都 `setState`** ——
+    `TextEditingController` 的监听是逐键触发的，而聊天页的 `setState`
+    会把整条消息列表重建一遍。现在用「匹配结果的名字串」当 key，
+    只有结果集真的变了才重建；普通打字完全不碰 UI。
+
+80. **补全的替换范围按光标算，不是按文本末尾** ——
+    用户可能在中间改命令名（`/se|arch`）。`parseSlashQuery` 返回的
+    `end` 是光标位置，直接用 `text.length` 会把后面的参数一起吃掉。
+
+81. **`callFunction` 的返回值必须包一层再 stringify** ——
+    `evaluate()` 的 `_normalize` 会把以 `{`/`[` 开头的文本直接解成 Dart
+    对象。老代码拿到结果后又 `jsonDecode(value.toString())`，而
+    `Map.toString()` 是 `{a: 1}`（键没引号），必然解析失败，报
+    「函数返回不可序列化」——所有返回对象的插件命令都中招，`/search`
+    只是最常被点到的那个。现在 JS 侧统一返回
+     `JSON.stringify({__sf_result: ...})`，Dart 侧用 `unwrapCallResult()`
+    拆包，字符串/对象/数组/null 都能过。
+
+83. **`drain()` 同样不能对 `List` 再 `jsonDecode`** ——
+    和上一条同源：`evaluate('__sf_drain()')` 的返回值已经被 `_normalize`
+    解成了 `List`。老代码又 `toString()` 后 `jsonDecode`，而
+    `List.toString()` 是 `[{id: 1, method: search.web}]`（键没引号），
+    必然解析失败 → 挂起的宿主调用被当成空队列**静默丢掉**。
+    后果不报错：`tools.register` 回不到宿主，`hasTools` 恒为 false，
+    模型连工具说明都看不到，AI 侧永远不会发起搜索。现在 List 直接用，
+    只有 String 才解析。回归见 `test/search_plugin_quickjs_test.dart`。
+
+84. **`invokeTool` 不能给工具参数再包一层 `{args: ...}`** ——
+    工具函数的形参就是**模型给的那份参数**（`function tool_web_search(args)`
+    直接读 `args.query`）。以前传的是 `{'args': args}`，内置搜索插件的
+    `pickQuery()` 读 `args.query` 永远是 undefined，于是每个 web_search
+    都在「必须提供 query 参数」处提前返回，一次网络请求都没发出去。
+    这个错位被返回值序列化的报错挡在前面，所以一直没被发现。
+    现在传扁平参数，并额外留一个 `args` 别名，给早期按 `{args: {...}}`
+    写的第三方插件兜底（模型自己传了 `args` 时不覆盖）。
+
+82. **多行 `TextField` 里 `onSubmitted` 不会触发** ——
+    `textInputAction: TextInputAction.newline` 时，回车是「插入换行」，
+    硬件 Enter 也被 `DefaultTextEditingShortcuts` 当成 `InsertNewlineIntent`，
+    根本走不到 `onSubmitted`。要实现回车发送，必须在 TextField **内层**
+    再包一个 `Shortcuts`（比 `DefaultTextEditingShortcuts` 更靠近焦点，
+    才会先被处理），并且只注册不带修饰键的 `enter`/`numpadEnter`——
+    `Shift+Enter` 不在名单里，自然还是换行。
+
+71. **CORS 失败在 Dart 侧长得像「网络不通」** ——
+    浏览器拦下请求时 `http` 只抛 `ClientException: XMLHttpRequest error.`，
+    没有状态码。之前它被归到「连不上服务器 → 检查网络」，
+    而用户改网络是没用的。现在 `_looksLikeCorsError()` 先于网络判断，
+    并给出「填 CORS 代理」的建议。
+
+68. **`flutter_test` 里真实文件 IO 必须在 `setUp` 里做完** ——
+    `testWidgets` 的 body 跑在 FakeAsync 里，`await JsonStore.writeBytes()`
+    或 `await appState.saveChat()` 永远不返回，测试表现是
+    「did not complete」然后被超时杀掉（不是断言失败，很容易误判成
+    死锁）。想在截图里看到附件图，就在 `setUp`（真实 Zone）里把
+    文件写好、聊天存好，body 里只 `pumpWidget`。
+
+85. **「插件日志什么都不显示」是两个 bug 叠出来的** ——
+    用户点「日志」看到空白，不是没出错，而是**失败恰好把日志带走了**：
+    1. `_activate` 失败后立刻 `runtime.dispose()` 并把引用丢掉，而
+       失败原因全在 `runtime.logs` 里 —— 最该看的那次反而最先消失。
+       现在 manager 用 `_retired` 保留失败的运行时，`logsFor()` 会退回到它；
+    2. 日志只有一条通路：插件自己调 `soulforge.log()`。宿主侧的失败
+       （权限拒绝、宿主 API 抛异常、drain 丢队列、槽位超时、返回值解包失败）
+       全都只塞进返回值，一个字都不进日志。现在 `_log()` 覆盖这些路径，
+       并且同时抄进全局 `AppLog`（设置页的运行日志也能看到）。
+    验证：故意写个 `cfg.missing.deep` 炸掉的插件，日志里能看到
+    `console.log` 输出 + `TypeError` + 带行号的堆栈。
+
+86. **日志抄送不能抄进 `host.log`** ——
+    `host.log` 是插件自己 `soulforge.log()` 的去处，`PluginRuntime.logs`
+    又会把它合并进来。`_log()` 如果同时写 `_runLog` 和 `host.log`，
+    每条日志在弹窗里会出现两遍。抄送目标是全局 `AppLog`，不是 host。
+    另外三处来源（运行期 / 宿主 / 沙箱）要**按时间排序**再显示，
+    否则「注册工具」会排在「开始加载」前面。
+
+87. **`registerTool` 曾经根本不接 `requires`** ——
+    `tools.register` 的桥接和 `PluginHostImpl.registerTool` 都没有这个参数，
+    于是清单里给工具写的额外权限要求（比如搜索工具要 `network`）
+    在注册时被静默丢掉，宿主的二次权限校验形同虚设。
+    现在两边都接上了，测试见 `test/plugin_log_test.dart`。
+
+88. **`skip:` 里不能读 `setUpAll` 才初始化的变量** ——
+    `skip` 在 group 声明阶段就求值，那时 `setUpAll` 还没跑，
+    表达式恒为 `!false == true` → **整组测试被静默跳过**，
+    报告里显示全绿，其实一条都没执行。要在测试体里早退：
+    `if (!await ensureJs()) return;`。
+
+89. **跑在旧构建上的「报错」先核对构建时间** ——
+    `build/windows/x64/runner/Debug/data/flutter_assets/kernel_blob.bin`
+    的 `LastWriteTime` 就是那次构建的时间。源码里的修复晚于它，
+    用户看到的就是老行为（本次「函数返回不可序列化」正是如此：
+    修复在 `quickjs_types.dart`，而运行中的 kernel 里连 `__sf_result`
+    字符串都搜不到）。先 `flutter build windows` 再复现。
+
+90. **桌面端报「当前平台不支持 QuickJS（Web 端）」是探测时序 bug** ——
+    `QuickJsSandbox.isSupported` 的实现是 `_availabilityCache ?? false`：
+    **「没探测过」被当成了「不支持」**。两条路径的差别就在这里：
+    - `enable()`（点开关）有 `probeRuntime()` 兜底 → 装完能用；
+    - `activateAll()`（重启应用）直接调 `_activate()`，**没人探测** →
+      缓存是 null → 每个已启用插件全被判成「Web 端不支持」。
+    表现是「装好能用，一重启全废」，而 dll 明明就在 exe 旁边。
+    修法有两层，缺一不可：
+    1. `activateAll()` 先 `await probeRuntime()`；
+    2. `PluginRuntime.activate()` 遇到 `!isSupported` 时自己再探一次
+       （缓存为 null ≠ 库不存在），真失败才报错。
+    同时把文案拆开：`platformSupported == false` 才是「Web 端」，
+    否则说「原生库加载失败，缺 flutter_js_plugin.dll / quickjs_c_bridge.dll」。
+    回归见 `test/plugin_probe_test.dart`（含变异验证：把探测去掉，
+    测试会精确复现这句报错）。
+
+91. **探测失败必须留下底层报错** ——
+    `probeAvailability()` 原来 `catch (_) {}` 把异常吞了，只留一个
+    `false`。用户看到「原生库不可用」却不知道缺哪个文件。现在
+    `QuickJsSandbox.availabilityError` 保存原始异常串
+    （dll 缺失时是 `Failed to load dynamic library ...`），
+    并拼进日志文案。
+
+92. **流式渲染必须自己剥工具块，不能等解析** ——
+    模型调工具时吐的是 `<tool name="web_search">{"query": ...}</tool>`，
+    而 `parseToolCalls` 要等**整个流结束**才跑。中间那几十个 token
+    会原样进 `streamingText` → 气泡里闪出一段内部 JSON，
+    看起来像 AI 把指令说出去了。
+    修法：`stripToolBlocksForDisplay()`（纯函数）在**赋值 `streamingText`
+    的那一行**就剥掉，两条流式路径（正常生成 / 生成候选）自动都覆盖。
+    三个必须处理的中间态，少一个都会闪：
+    1. 已闭合的块 → 整段删；
+    2. 未闭合的块 → 从 `<tool ...>` 删到末尾（后面的 JSON 还没吐完）；
+    3. 末尾半截标记（`<`、`<to`、`<tool na`）→ 也删。
+    回归见 `test/tool_calls_test.dart` 的「逐字符流式」用例：
+    对完整文本的**每一个前缀**断言不露 `<tool` / `query` / 参数值。
+
+93. **`parseToolCalls` 的 `matches.isEmpty` 早退会漏掉残块** ——
+    没有闭合块 ≠ 没有工具块。输出被截断时留下
+    `<tool name="x">{"query":` 这种残块，早退直接 `text: raw` 会把它
+    当正常回复存下来，下次拼提示词又发给模型。现在空匹配分支也过
+    `stripToolBlocksForDisplay`（无残块时返回值不变，行为兼容）。
+
+94. **半截标记的正则别把 `(?:\s[^>]*)?` 挂在外层** ——
+    写成 `<t?o?o?l?(?:\s[^>]*)?$` 时，`如果 a < b 就成立` 会被
+    匹配成 `< b 就成立` 整段剥掉（正文里的 `<` 被误伤）。
+    属性部分只能在前缀完整匹配到 `tool` 之后才允许：
+    `<(?:t(?:o(?:o(?:l(?:\s[^>]*)?)?)?)?)?$`。
+
+95. **默认搜索后端不能是 DuckDuckGo** ——
+    实测（TCP 端口探测 + 真实 HTTP 请求双验证）：`html.duckduckgo.com`、
+    `api.duckduckgo.com` 在部分网络环境（含国内）**连 TCP 都建不起来**，
+    表现成「搜索一直失败」，用户会以为功能坏了。默认值改成 Bing
+    （`www.bing.com` 实测可达性最好，同样免密钥）。
+    连带要改的地方容易漏：
+    - `SearchConfig.backend` 默认值；
+    - `SearchBackendLabel.parse()` 的兜底；
+    - `SearchResponse.backend` 的默认值；
+    - `SearchResponse.failure()` 的兜底。
+    少改一处，失败响应就会把后端报成 DDG，排查时被误导。
+    另外：测试里用 `SearchConfig.new` 当 resolver 的用例会跟着变，
+    测 DDG 行为的地方必须**显式**指定 `backend: SearchBackend.duckduckgo`。
+
+96. **Tavily 的免密钥模式是个宝藏** ——
+    `POST https://api.tavily.com/search` + `X-Tavily-Access-Mode: keyless`
+    就能用，不注册、不填 key、不需要信用卡。实测可用，中文正常，
+    返回带 `score` 相关性评分和**完整正文**（不是摘要）。
+    填了 key 就自动走 `Authorization: Bearer`，免费 1000 次/月、100 RPM。
+    两种模式**响应结构完全一致**，解析代码只有一份，切换零成本。
+    三个实现细节：
+    - `search_depth: basic`（1 credit）而不是 `advanced`（2 credit），
+      搜索场景没必要花双倍额度；
+    - `content` 是完整正文，必须截断（默认 400 字），否则吃掉大量上下文；
+    - 200 + 空结果要当失败报，静默返回空列表模型会以为「网上确实没有」。
+    免密钥限流有时返回**纯文本**说明而不是 JSON，错误解析两种都要吃得下。
+
+97. **`String.fromEnvironment` 不读环境变量** ——
+    它只认 `--dart-define`。测试里想靠 `$env:SF_LIVE_SEARCH=1` 开关
+    真实网络用例，必须用 `Platform.environment['SF_LIVE_SEARCH']`。
+    写成前者会永远返回空串，表现成「设了变量还是全部跳过」，
+    而且报告显示全绿，很容易误以为跑过了。
+
+
 ---
 
 ## 11. 文件速查
+
+### 2026-12-11 搜索后端轮（Tavily + 默认 Bing）
+
+| 文件 | 作用 |
+|---|---|
+| `SearchBackend.tavily` | 免密钥 / 可选 key，两种模式响应结构一致 |
+| `_searchTavily()` | `X-Tavily-Access-Mode: keyless` 或 `Authorization: Bearer` |
+| `parseTavilyJson()` | 解析 + 正文截断 + URL 去重（纯函数，可单测） |
+| `_tavilyError()` | 401/429/434 翻译成人话；免密钥纯文本错误也认 |
+| `SearchConfig.tavilyApiKey` / `tavilyMaxContentChars` | key 留空走免密钥；正文默认截 400 字 |
+| `SearchBackendLabel.defaultBackend` | **Bing**，替换原来的 DuckDuckGo |
+| `SearchBackendLabel.requirementHint` | 每个后端「需要配什么」的一句话说明 |
+| 设置页「测试搜索」 | 改用**草稿**配置探测，切后端后立刻能验证 |
+
+改动较大的文件：`core/search/search_service.dart`（枚举 + Tavily + 默认值）、
+`ui/screens/settings_screen.dart`（Tavily key / 截断长度输入框、草稿探测）。
+
+新增测试：
+- `test/search_service_test.dart` 新增 30 个（Tavily 解析 8 + 请求层 9 +
+  默认后端 5 + 序列化 3 + 修正 2 个旧用例）；
+- `test/search_live_test.dart`（3 个真实网络用例，`SF_LIVE_SEARCH=1` 才跑，
+  含逐后端连通性诊断）；
+- `test/search_e2e_live_test.dart`（插件工具 → Tavily 全链路真实冒烟）。
+
+### 2026-12-11 插件日志轮
+
+| 文件 | 作用 |
+|---|---|
+| `core/plugins/plugin_log.dart` | `PluginLogLevel` / `PluginLogEntry` / `PluginLogBuffer`（环形 500 条）+ `describePluginError()` |
+| `PluginHostImpl.logEntries` | 宿主侧日志，`registerTool` 现在接 `requires` |
+| `PluginRuntime._log()` | 运行期日志 + 抄送全局 `AppLog`；`logEntries` 按时间合并三处来源 |
+| `PluginManager._retired` / `hasLogsFor()` | 保留启用失败的运行时，日志不再随失败一起消失 |
+| `PluginManager.activateAll()` | **启动时先探测原生库**（治「重启后报 Web 端不支持」） |
+| `QuickJsSandbox.availabilityError` | 探测失败的原始异常，拼进日志 |
+| `_PluginLogDialog`（`ui/screens/plugins_screen.dart`） | 分级筛选、错误计数、复制全部 |
+| `stripToolBlocksForDisplay()`（`core/prompt/tool_calls.dart`） | 流式渲染剥工具块：闭合块、未闭合尾巴、半截标记 |
+
+改动较大的文件：`core/plugins/quickjs_sandbox_io.dart`（脚本错误/超时/解包失败/
+drain 失败/桥异常全部留痕，`console.*` 改成结构化条目）、
+`core/plugins/plugin_runtime.dart`（启停、命令、工具、槽位超时、宿主调用失败）、
+`core/plugins/plugin_manager.dart`（`_noteManagerFailure`）、
+`state/chat_runtime.dart`（两处 `streamingText` 赋值改为先剥工具块）。
+
+新增测试：`test/plugin_log_test.dart`（14 个：缓冲、级别解析、失败留痕）、
+`test/plugin_probe_test.dart`（5 个：探测时序、文案分支）、
+`test/tool_calls_test.dart` 新增「流式渲染」组（8 个：逐字符不泄漏）。
+
+### 2026-12-10 回车与解包轮
+
+| 文件 | 作用 |
+|---|---|
+| `unwrapCallResult()`（`core/plugins/quickjs_types.dart`） | 拆 `{__sf_result: ...}` 包装，Map/String 两种形态都吃（可单测） |
+| `QuickJsSandbox.callFunction()` | 返回值改为包装后 stringify，字符串不再被当 JSON 二次解析 |
+
+改动较大的文件：`ui/screens/chat_screen.dart`（`_handleSendIntent` 统一回车入口、
+Shortcuts 注册 enter/numpadEnter）。
+
+### 2026-12-10 补全轮新增
+
+| 文件 | 作用 |
+|---|---|
+| `core/commands/slash_commands.dart` | 内置命令清单 + `parseSlashQuery` / `filterSlashCommands` / `buildSlashCommandSpecs`（纯逻辑，可单测） |
+| `ui/widgets/slash_command_menu.dart` | 输入框上方的补全菜单，只负责画和点 |
+
+改动较大的文件：`ui/screens/chat_screen.dart`（`_input` 监听、`_pickCommand`、
+Tab/Esc 快捷键、`_showHelp` 改用同一份清单）。
+
+### 2026-12-10 搜索轮新增
+
+| 文件 | 作用 |
+|---|---|
+| `SearchBackend.bing` / `_searchBing` | Bing 的 RSS 后端（免密钥） |
+| `parseBingRss()` | 解析 RSS 2.0，剥 CDATA、解码实体、按 limit 截断 |
+| `SearchService.searchGithub()` | GitHub 官方 REST 搜索（仓库 / issue / 用户 / 代码） |
+| `parseGithubJson()` / `normalizeGithubType()` | 四种类型压成统一结果；类型归一化 |
+| `SearchConfig.githubToken` | GitHub token（可选；代码搜索必需） |
+| `PluginManager.upgradeBuiltinPlugins()` | 内置插件按版本号自动更新，保留授权与开关 |
+
+改动较大的文件：`core/search/search_service.dart`（枚举 + Bing + GitHub）、
+`core/plugins/search_plugin.dart`（v1.2.0：新增 `github_search` 工具与 `/gh` 命令）、
+`core/plugins/{plugin_host_api,plugin_host_impl,plugin_runtime}.dart`（`search.github`）、
+`core/plugins/plugin_manager.dart`（启动升级）、`ui/home_shell.dart`（先升级后激活）、
+`ui/screens/settings_screen.dart`（引擎下拉用 `engines` + GitHub token 输入框）。
+
+### 2026-12-10 工具轮新增
+
+| 文件 | 作用 |
+|---|---|
+| `injectToolMessages()`（`core/prompt/prompt_builder.dart`） | 把「可用工具」块与「临门提醒」插到正确位置（可单测的纯函数） |
+| `buildToolReminderFromSpecs()`（`core/prompt/tool_calls.dart`） | 历史之后那一行提醒，用真实工具名/参数名做示例 |
+| `kChatModeToolClause`（`core/prompt/chat_mode.dart`） | 聊天模式下对工具块的豁免条款 |
+
+改动较大的文件：`core/prompt/tool_calls.dart`（说明块重写）、
+`core/prompt/chat_mode.dart`（`chatModeInstructionFor` 加 `hasTools`）、
+`core/plugins/plugin_manager.dart`（`buildToolReminder`）、
+`state/chat_runtime.dart`（改走统一注入 + 两处调用传 `hasTools`）、
+`test/tool_calls_test.dart`（说明块断言 + 注入位置四条规则）、
+`test/chat_mode_test.dart`（有/无工具两种模式）。
+
+### 2026-12-08 渠道轮新增
+
+| 文件 | 作用 |
+|---|---|
+| `core/api/channel_http.dart` | 按渠道配置建 HTTP 客户端（条件导入分平台），并暴露「当前平台支不支持」 |
+| `core/api/channel_http_io.dart` | 桌面/移动端：`IOClient` + `findProxy` + `badCertificateCallback` |
+| `core/api/channel_http_web.dart` | 网页版：只能返回默认客户端（代理/证书归浏览器管） |
+| `core/api/proxy_config.dart` | `parseProxyAddress()` 纯函数：省略协议、带认证、IPv6、SOCKS 标记、展示时隐去密码 |
+| `test/channel_http_test.dart` | 地址解析 10 例、配置读写、老配置默认值、客户端创建、注入客户端优先 |
+
+改动较大的文件：`core/api/llm_client.dart`（按 `代理|跳过证书` 缓存客户端）、
+`core/models/settings.dart`（`httpProxy` / `skipSslVerify`）、
+`ui/screens/connections_screen.dart`（「高级设置」折叠区：代理 + 证书 + 超时 +
+请求头 + 跨域代理，列表项上标「代理 / 不校验证书」）、
+`state/chat_runtime.dart`（网络错误追加代理提示）、
+`test/mobile_screenshot_test.dart`（连接编辑页截图用例）。
+
+### 2026-12-07 表现轮新增
+
+| 文件 | 作用 |
+|---|---|
+| `ui/widgets/markdown_text.dart` | 消息正文的 Markdown 渲染（深色样式表、无标记快路径、流式纯文本、点链接弹窗） |
+| `core/models/message_split.dart` | `splitChatParts()` 把一条回复按 `<|split|>` 拆成多个气泡文本 |
+| `test/markdown_text_test.dart` | 快路径 / 误判 / 流式 / 软换行 / 表格代码块溢出 |
+| `test/message_split_test.dart` | 分隔符变体、空气泡、超上限合并、提示词里带标记 |
+| `test/plugin_scan_test.dart` | 坏目录上报、重复 id 去重、计数口径 |
+
+改动较大的文件：`ui/widgets/message_bubble.dart`（`displayContent` / `showActions` /
+`showAttachments` 三个开关，正文走 Markdown）、`ui/screens/chat_screen.dart`
+（itemBuilder 拆气泡 + 流式气泡 + 分条菜单项 + `/split`）、
+`core/plugins/plugin_store.dart`（`scan()` + `PluginScanResult`）、
+`core/plugins/plugin_manager.dart`（`installedCount` / `enabledCount` / `forgetBrokenDir`）、
+`ui/screens/plugins_screen.dart`（问题目录卡片 + 监听）、
+`ui/screens/settings_screen.dart`（`ListenableBuilder` + 计数文案 + 扩展换图标）、
+`core/models/settings.dart`（`chatSplitReplies`）。
+
+### 2026-12-07 协议轮新增
+
+| 文件 | 作用 |
+|---|---|
+| `core/api/responses_adapter.dart` | OpenAI Responses API（`/v1/responses`），流式事件 `response.*` |
+| `test/responses_adapter_test.dart` | 请求体字段、文本块类型、SSE 解析、代理三种写法、请求头解析 |
+
+改动较大的文件：`core/api/backend_adapter.dart`（`resolveUrl` / `applyProxy`）、
+`core/models/settings.dart`（`openaiResponses` 枚举 + `parseHeaderLines`）、
+`core/api/llm_client.dart`（工厂加一支）、六个适配器（endpoint 走代理）、
+`core/diagnostics/app_log.dart`（CORS 单独识别）、
+`ui/screens/connections_screen.dart`（请求头编辑框 + CORS 代理输入 + 预设胶囊）。
+
+### 2026-12-07 多模态轮新增
+
+| 文件 | 作用 |
+|---|---|
+| `core/prompt/prompt_image.dart` | 多模态图片（mime + 裸 base64），带 `dataUrl` 与 800 token 估值 |
+| `core/models/attachment.dart` | `AttachmentKind` / `AttachmentDraft`（待发） / `ChatAttachment`（已存） |
+| `core/documents/document_extractor.dart` | txt/md/json/csv/代码 + docx 抽正文，PDF 明确拒绝，8000 字截断 |
+| `core/media/sticker/sticker_service.dart` | 表情包：提示词模板 + 调生图 + `drawCaption()` 本地叠字 |
+| `ui/widgets/sticker_panel.dart` | 表情面板（生成 + 网格浏览 + 点选发送 + 长按删除） |
+| `test/multimodal_test.dart` | 四个适配器的多模态格式、图片挂载、文档抽取、表情提示词 |
+
+改动较大的文件：`core/api/{openai,claude,gemini,ollama}_adapter.dart`（多模态格式）、
+`core/prompt/prompt_builder.dart`（`visionImages` + `_hasPayload` + token 计入图片）、
+`ui/widgets/message_bubble.dart`（图片组 / 文档卡片 / 无气泡表情）、
+`ui/screens/chat_screen.dart`（附件按钮 + 待发附件条 + 表情入口）、
+`core/models/settings.dart`（`supportsVision`）、`core/io/app_paths.dart`
+（`attachments/`、`images/stickers/`）。
+
+### 2026-12-06 功能轮新增
+
+```
+lib/core/prompt/chat_mode.dart                ChatMode 提示词：kChatModeInstruction / 续写提醒
+lib/core/diagnostics/app_log.dart             AppLog 环形缓冲 + describeApiError 错误通俗化
+lib/core/prompt/context_compressor.dart       手动压缩上下文（摘要 + 隐藏原文 + 撤销）
+lib/ui/widgets/log_panel.dart                 运行日志面板（等级筛选 / 复制 / 清空）
+lib/core/media/image_transcode.dart           ensurePngAvatar：任意图 → PNG（修复轮）
+
+test/chat_mode_test.dart                      10 个：模式序列化、提示词、注入位置、宏展开
+test/app_log_test.dart                        17 个：错误翻译 10 + 日志缓冲 7
+test/context_compressor_test.dart             11 个：压缩 9 + 撤销 2
+test/message_bubble_test.dart                 14 个：时间格式 4 + 气泡布局 5 + 摘要卡片 5
+test/avatar_flow_test.dart                    9 个（修复轮）
+```
+
+### 2026-12-06 功能轮大幅修改
+
+```
+lib/core/models/chat.dart              ChatMode 枚举 + ChatSession.mode / isChatMode；extra 不再 const
+lib/core/prompt/prompt_builder.dart    build(modeInstruction:)，插在 __HISTORY__ 之前（含兜底分支）
+lib/state/chat_runtime.dart            setMode / _responseBudget / _fail / compressContext / undoCompression
+lib/ui/widgets/message_bubble.dart     头像 + 名字·时间布局、SummaryMessageCard、formatMessageTime
+lib/ui/screens/chat_screen.dart        模式胶囊、压缩对话框、错误条重做、日志入口、斜杠命令
+```
 
 ### 第五轮新增
 

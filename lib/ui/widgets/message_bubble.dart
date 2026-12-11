@@ -6,11 +6,36 @@ import 'package:flutter/services.dart';
 import '../../core/io/app_paths.dart';
 import '../../core/media/media_config.dart';
 import '../../core/media/speech_service.dart';
+import '../../core/models/attachment.dart';
 import '../../core/models/chat.dart';
 import '../../state/chat_runtime.dart';
 import '../theme.dart';
+import 'markdown_text.dart';
+
+/// 消息时间的显示文本。
+///
+/// 今天的消息只给 `HH:mm`，其余带日期——聊天工具里没人关心今天那条是
+/// 几点几分，但隔了几天再翻就必须知道是哪天。
+String formatMessageTime(int milliseconds, {DateTime? now}) {
+  if (milliseconds <= 0) return '';
+  final time = DateTime.fromMillisecondsSinceEpoch(milliseconds);
+  final ref = now ?? DateTime.now();
+  final sameDay = time.year == ref.year && time.month == ref.month && time.day == ref.day;
+  final hm = '${time.hour.toString().padLeft(2, '0')}:'
+      '${time.minute.toString().padLeft(2, '0')}';
+  if (sameDay) return hm;
+  if (time.year == ref.year) {
+    return '${time.month.toString().padLeft(2, '0')}-'
+        '${time.day.toString().padLeft(2, '0')} $hm';
+  }
+  return '${time.year}-${time.month.toString().padLeft(2, '0')}-'
+      '${time.day.toString().padLeft(2, '0')} $hm';
+}
 
 /// 单条消息气泡。
+///
+/// 布局按「聊天工具」来：左边（或右边）一个头像，头像旁边是「名字 · 时间」
+/// 和气泡本体。原来只有居中的一坨文字，看不出谁说的、也不知道是什么时候说的。
 class MessageBubble extends StatelessWidget {
   const MessageBubble({
     super.key,
@@ -18,6 +43,7 @@ class MessageBubble extends StatelessWidget {
     required this.runtime,
     required this.isStreaming,
     required this.showName,
+    this.avatar,
     this.onEdit,
     this.onDelete,
     this.onBranch,
@@ -26,12 +52,35 @@ class MessageBubble extends StatelessWidget {
     this.onNewSwipe,
     this.onNextSwipe,
     this.onPrevSwipe,
+    this.onUndoCompress,
+    this.displayContent,
+    this.showActions = true,
+    this.showAttachments = true,
   });
 
   final ChatMessage message;
   final ChatRuntime runtime;
   final bool isStreaming;
   final bool showName;
+
+  /// 只渲染这段文字，而不是整条消息的正文。
+  ///
+  /// 「一次调用、分几条发」时，聊天页会把一条回复拆成好几个气泡，
+  /// 每个气泡都复用这个组件（消息本身还是一整条，swipe / 删除 /
+  /// 重新生成都还挂在它身上）。为 null 时用 [message] 自己的正文。
+  final String? displayContent;
+
+  /// 是否显示底部的操作行。分条时只有最后一个气泡显示，
+  /// 否则一条回复下面会挂五六排「朗读 / 编辑 / 删除」。
+  final bool showActions;
+
+  /// 是否渲染附件（图片 / 表情 / 文档）。分条时只有第一个气泡渲染。
+  final bool showAttachments;
+
+  /// 头像。由聊天页传进来（它才知道这个 id 对应哪个角色/人格），
+  /// 组件本身不去碰 AppState，方便在测试里单独渲染。
+  final Widget? avatar;
+
   final VoidCallback? onEdit;
   final VoidCallback? onDelete;
   final VoidCallback? onBranch;
@@ -40,6 +89,9 @@ class MessageBubble extends StatelessWidget {
   final VoidCallback? onNewSwipe;
   final VoidCallback? onNextSwipe;
   final VoidCallback? onPrevSwipe;
+
+  /// 撤销这次压缩（只对摘要消息有效）。
+  final VoidCallback? onUndoCompress;
 
   @override
   Widget build(BuildContext context) {
@@ -55,6 +107,12 @@ class MessageBubble extends StatelessWidget {
         toolName: (message.extra['toolName'] ?? '').toString(),
         ok: message.extra['ok'] != false,
       );
+    }
+
+    // 压缩摘要：也是 system 消息，但绝不能用分割线渲染——
+    // 摘要本身有几百字，塞进居中的斜体行里整页都会垮。
+    if ((message.extra['kind'] ?? '').toString() == 'summary') {
+      return SummaryMessageCard(message: message, onUndo: onUndoCompress);
     }
 
     if (isSystem) {
@@ -85,50 +143,106 @@ class MessageBubble extends StatelessWidget {
         ? SoulForgeTheme.soul.withValues(alpha: 0.13)
         : SoulForgeTheme.coalLight;
 
-    final imagePath = (message.extra['imagePath'] ?? '').toString();
+    final imagePath = showAttachments
+        ? (message.extra['imagePath'] ?? '').toString()
+        : '';
     final hasImage = imagePath.trim().isNotEmpty;
 
-    return Padding(
-      padding: EdgeInsets.fromLTRB(isUser ? 56 : 12, 4, isUser ? 12 : 56, 4),
-      child: Column(
-        crossAxisAlignment: isUser ? CrossAxisAlignment.end : CrossAxisAlignment.start,
-        children: <Widget>[
-          if (showName)
-            Padding(
-              padding: const EdgeInsets.only(left: 4, bottom: 4),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  Text(
-                    message.name.isNotEmpty
-                        ? message.name
-                        : (isUser ? runtime.userName : runtime.charName),
+    final attachments = showAttachments
+        ? ChatAttachment.listFrom(message.extra['attachments'])
+        : const <ChatAttachment>[];
+    final imagePaths = attachments
+        .where((a) => a.kind == AttachmentKind.image && a.path.isNotEmpty)
+        .map((a) => a.path)
+        .toList();
+    final stickers = attachments
+        .where((a) => a.kind == AttachmentKind.sticker && a.path.isNotEmpty)
+        .toList();
+    final docs = attachments.where((a) => a.isDocument).toList();
+    final text = displayContent ?? message.content;
+    final hasText = text.trim().isNotEmpty;
+
+    // 纯表情：不套气泡。表情本身有底色，再包一层框就像贴了张邮票。
+    final stickerOnly = stickers.isNotEmpty &&
+        imagePaths.isEmpty &&
+        docs.isEmpty &&
+        !hasImage &&
+        !hasText;
+
+    final displayName = message.name.isNotEmpty
+        ? message.name
+        : (isUser ? runtime.userName : runtime.charName);
+    final timeText = formatMessageTime(message.sendDate);
+
+    // 气泡最大宽度：宽屏上不跟着窗口一起拉长，否则一行几百个字根本没法读。
+    final maxBubbleWidth =
+        (MediaQuery.sizeOf(context).width * 0.78).clamp(200.0, 620.0);
+
+    final body = Column(
+      crossAxisAlignment: isUser ? CrossAxisAlignment.end : CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        // 名字 + 时间。时间每条都给：聊天工具里「这句话什么时候说的」
+        // 是基本信息，不能只在分组第一条上出现。
+        Padding(
+          padding: EdgeInsets.only(
+            left: isUser ? 0 : 4,
+            right: isUser ? 4 : 0,
+            bottom: 3,
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              if (showName && displayName.trim().isNotEmpty) ...<Widget>[
+                // 名字可能是「一个名字特别长的角色用来测试文字截断」这种，
+                // 不给 Flexible + 省略号会在 320dp 上把这一行撑爆。
+                Flexible(
+                  child: Text(
+                    displayName,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                     style: TextStyle(
                       fontSize: 11,
                       fontWeight: FontWeight.w600,
                       color: accent.withValues(alpha: 0.85),
                     ),
                   ),
-                  if (message.hidden) ...<Widget>[
-                    const SizedBox(width: 6),
-                    const Icon(Icons.visibility_off_outlined, size: 11, color: SoulForgeTheme.ash),
-                  ],
-                  if (message.isEdited) ...<Widget>[
-                    const SizedBox(width: 6),
-                    const Text('已编辑',
-                        style: TextStyle(fontSize: 10, color: SoulForgeTheme.ash)),
-                  ],
-                ],
-              ),
-            ),
-          Container(
+                ),
+                const SizedBox(width: 6),
+              ],
+              if (timeText.isNotEmpty)
+                Text(
+                  timeText,
+                  style: TextStyle(
+                    fontSize: 10,
+                    color: SoulForgeTheme.ash.withValues(alpha: 0.75),
+                  ),
+                ),
+              if (message.hidden) ...<Widget>[
+                const SizedBox(width: 6),
+                const Icon(Icons.visibility_off_outlined, size: 11, color: SoulForgeTheme.ash),
+              ],
+              if (message.isEdited) ...<Widget>[
+                const SizedBox(width: 6),
+                const Text('已编辑',
+                    style: TextStyle(fontSize: 10, color: SoulForgeTheme.ash)),
+              ],
+            ],
+          ),
+        ),
+        if (stickerOnly)
+          _MessageImage(path: stickers.first.path, maxSide: 132, radius: 8)
+        else
+        ConstrainedBox(
+          constraints: BoxConstraints(maxWidth: maxBubbleWidth),
+          child: Container(
             decoration: BoxDecoration(
               color: bg,
               borderRadius: BorderRadius.only(
-                topLeft: const Radius.circular(14),
-                topRight: const Radius.circular(14),
-                bottomLeft: Radius.circular(isUser ? 14 : 4),
-                bottomRight: Radius.circular(isUser ? 4 : 14),
+                topLeft: Radius.circular(isUser ? 14 : 4),
+                topRight: Radius.circular(isUser ? 4 : 14),
+                bottomLeft: const Radius.circular(14),
+                bottomRight: const Radius.circular(14),
               ),
               border: Border.all(
                 color: message.hidden
@@ -143,16 +257,38 @@ class MessageBubble extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 mainAxisSize: MainAxisSize.min,
                 children: <Widget>[
+                  // 表情 + 文字时，表情在气泡里排第一行（用户可能想「发个表情再说句话」）
+                  for (final s in stickers) ...<Widget>[
+                    _MessageImage(path: s.path, maxSide: 120, radius: 8),
+                    const SizedBox(height: 6),
+                  ],
                   if (hasImage) ...<Widget>[
                     _MessageImage(path: imagePath),
-                    if (message.content.trim().isNotEmpty) const SizedBox(height: 8),
+                    if (hasText) const SizedBox(height: 8),
                   ],
-                  if (message.content.trim().isNotEmpty || !hasImage)
-                    _MessageContent(content: message.content, isStreaming: isStreaming),
+                  if (imagePaths.isNotEmpty) ...<Widget>[
+                    _AttachmentGallery(paths: imagePaths),
+                    if (hasText) const SizedBox(height: 8),
+                  ],
+                  for (final doc in docs) ...<Widget>[
+                    _DocumentCard(attachment: doc),
+                    const SizedBox(height: 6),
+                  ],
+                  if (hasText ||
+                      (imagePaths.isEmpty &&
+                          docs.isEmpty &&
+                          stickers.isEmpty &&
+                          !hasImage))
+                    _MessageContent(
+                      content: text,
+                      isStreaming: isStreaming,
+                    ),
                 ],
               ),
             ),
           ),
+        ),
+        if (showActions) ...<Widget>[
           const SizedBox(height: 2),
           _MessageActions(
             message: message,
@@ -171,6 +307,27 @@ class MessageBubble extends StatelessWidget {
             onPrevSwipe: onPrevSwipe,
           ),
         ],
+      ],
+    );
+
+    // 头像跟着气泡走：用户在右、角色在左，和所有聊天软件一致。
+    // 头像顶部对齐，气泡长起来时头像不会飘到中间。
+    final avatarSlot = SizedBox(width: 34, child: Align(alignment: Alignment.topCenter, child: avatar));
+
+    return Padding(
+      padding: EdgeInsets.fromLTRB(isUser ? 12 : 8, 3, isUser ? 8 : 12, 3),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisAlignment: isUser ? MainAxisAlignment.end : MainAxisAlignment.start,
+        children: isUser
+            ? <Widget>[
+                Flexible(fit: FlexFit.loose, child: body),
+                if (avatar != null) ...<Widget>[const SizedBox(width: 8), avatarSlot],
+              ]
+            : <Widget>[
+                if (avatar != null) ...<Widget>[avatarSlot, const SizedBox(width: 8)],
+                Flexible(fit: FlexFit.loose, child: body),
+              ],
       ),
     );
   }
@@ -211,9 +368,13 @@ class MessageBubble extends StatelessWidget {
 /// 用 StatefulWidget 而不是直接在 build 里开 FutureBuilder：
 /// Future 只建一次，滚动列表重建时不会反复读盘导致闪烁。
 class _MessageImage extends StatefulWidget {
-  const _MessageImage({required this.path});
+  const _MessageImage({required this.path, this.maxSide = 320, this.radius = 10});
 
   final String path;
+
+  /// 显示上限（表情包用小一点，普通图片大一点）。
+  final double maxSide;
+  final double radius;
 
   @override
   State<_MessageImage> createState() => _MessageImageState();
@@ -238,10 +399,10 @@ class _MessageImageState extends State<_MessageImage> {
       future: _future,
       builder: (context, snapshot) {
         if (snapshot.connectionState != ConnectionState.done) {
-          return const SizedBox(
-            width: 180,
-            height: 180,
-            child: Center(
+          return SizedBox(
+            width: widget.maxSide,
+            height: widget.maxSide,
+            child: const Center(
               child: SizedBox(
                 width: 20,
                 height: 20,
@@ -267,9 +428,12 @@ class _MessageImageState extends State<_MessageImage> {
         return GestureDetector(
           onTap: () => _openFullScreen(context, bytes),
           child: ClipRRect(
-            borderRadius: BorderRadius.circular(10),
+            borderRadius: BorderRadius.circular(widget.radius),
             child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 320, maxHeight: 320),
+              constraints: BoxConstraints(
+                maxWidth: widget.maxSide,
+                maxHeight: widget.maxSide,
+              ),
               child: Image.memory(bytes, fit: BoxFit.contain),
             ),
           ),
@@ -297,6 +461,144 @@ class _MessageImageState extends State<_MessageImage> {
   }
 }
 
+/// 一条消息里的多张图片。
+///
+/// 单图直接铺开；两张以上排成小格子——并排三张原图会把气泡撑到屏幕外，
+/// 用户还得横向滑，聊天工具里没人这么干。
+class _AttachmentGallery extends StatelessWidget {
+  const _AttachmentGallery({required this.paths});
+
+  final List<String> paths;
+
+  @override
+  Widget build(BuildContext context) {
+    if (paths.length == 1) return _MessageImage(path: paths.first);
+    return Wrap(
+      spacing: 6,
+      runSpacing: 6,
+      children: <Widget>[
+        for (final path in paths)
+          SizedBox(
+            width: 104,
+            height: 104,
+            child: _MessageImage(path: path, maxSide: 104, radius: 8),
+          ),
+      ],
+    );
+  }
+}
+
+/// 文档附件卡片。
+///
+/// 不显示全文：一份文档几千字，塞进气泡会把对话刷得看不见。
+/// 点一下才展开，平时只露「文件名 + 大小 + 行数」。
+class _DocumentCard extends StatelessWidget {
+  const _DocumentCard({required this.attachment});
+
+  final ChatAttachment attachment;
+
+  @override
+  Widget build(BuildContext context) {
+    final lines = attachment.text.isEmpty
+        ? 0
+        : attachment.text.split('\n').length;
+    final meta = <String>[
+      if (attachment.sizeLabel.isNotEmpty) attachment.sizeLabel,
+      if (lines > 0) '$lines 行',
+      '已交给模型',
+    ].join(' · ');
+
+    return InkWell(
+      borderRadius: BorderRadius.circular(8),
+      onTap: () => _showContent(context),
+      child: Container(
+        constraints: const BoxConstraints(maxWidth: 300),
+        padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
+        decoration: BoxDecoration(
+          color: SoulForgeTheme.coalLighter,
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: SoulForgeTheme.ember.withValues(alpha: 0.22)),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            const Icon(Icons.description_outlined, size: 18, color: SoulForgeTheme.ember),
+            const SizedBox(width: 8),
+            Flexible(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Text(
+                    attachment.name.isEmpty ? '文档' : attachment.name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                  ),
+                  if (meta.isNotEmpty)
+                    Text(
+                      meta,
+                      style: const TextStyle(fontSize: 10, color: SoulForgeTheme.ash),
+                    ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 6),
+            const Icon(Icons.chevron_right, size: 16, color: SoulForgeTheme.ash),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _showContent(BuildContext context) {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: SoulForgeTheme.coalLight,
+      builder: (ctx) => DraggableScrollableSheet(
+        expand: false,
+        initialChildSize: 0.7,
+        maxChildSize: 0.95,
+        builder: (ctx, controller) => Column(
+          children: <Widget>[
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 14, 8, 8),
+              child: Row(
+                children: <Widget>[
+                  Expanded(
+                    child: Text(
+                      attachment.name.isEmpty ? '文档' : attachment.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+                    ),
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.close, size: 18),
+                    onPressed: () => Navigator.pop(ctx),
+                  ),
+                ],
+              ),
+            ),
+            const Divider(height: 1),
+            Expanded(
+              child: SingleChildScrollView(
+                controller: controller,
+                padding: const EdgeInsets.all(16),
+                child: SelectableText(
+                  attachment.text.isEmpty ? '（没有抽取到文字）' : attachment.text,
+                  style: const TextStyle(fontSize: 13, height: 1.6),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class _MessageContent extends StatelessWidget {
   const _MessageContent({required this.content, required this.isStreaming});
 
@@ -316,10 +618,7 @@ class _MessageContent extends StatelessWidget {
       );
     }
 
-    return SelectableText(
-      content,
-      style: const TextStyle(fontSize: 14, height: 1.6),
-    );
+    return MessageMarkdown(text: content, isStreaming: isStreaming);
   }
 }
 
@@ -514,6 +813,107 @@ class _ActionIcon extends StatelessWidget {
           // 24dp 的点击区在手机上太难点中，放大到 32dp
           padding: const EdgeInsets.all(8),
           child: Icon(icon, size: 16, color: SoulForgeTheme.ash),
+        ),
+      ),
+    );
+  }
+}
+
+/// 压缩摘要卡片。
+///
+/// 摘要是一条 `system` 消息，但它不是「旁白」，而是「前面那些话的替身」。
+/// 所以给它一个独立的样式：折叠起来只占两行，点开能读全文，右边一个
+/// 「撤销」——压缩是有损操作，必须给用户反悔的机会。
+class SummaryMessageCard extends StatefulWidget {
+  const SummaryMessageCard({super.key, required this.message, this.onUndo});
+
+  final ChatMessage message;
+  final VoidCallback? onUndo;
+
+  @override
+  State<SummaryMessageCard> createState() => _SummaryMessageCardState();
+}
+
+class _SummaryMessageCardState extends State<SummaryMessageCard> {
+  bool _expanded = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final count = (widget.message.extra['compressedCount'] as num?)?.toInt() ?? 0;
+    final body = widget.message.content
+        .replaceFirst(RegExp(r'^【前情摘要】\s*'), '')
+        .trim();
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 6, 12, 6),
+      child: Container(
+        decoration: BoxDecoration(
+          color: SoulForgeTheme.soul.withValues(alpha: 0.09),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: SoulForgeTheme.soul.withValues(alpha: 0.32)),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            InkWell(
+              onTap: () => setState(() => _expanded = !_expanded),
+              borderRadius: BorderRadius.circular(12),
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(12, 9, 8, 9),
+                child: Row(
+                  children: <Widget>[
+                    const Icon(Icons.compress, size: 14, color: SoulForgeTheme.soulSoft),
+                    const SizedBox(width: 8),
+                    const Text(
+                      '前情摘要',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w700,
+                        color: SoulForgeTheme.soulSoft,
+                      ),
+                    ),
+                    if (count > 0) ...<Widget>[
+                      const SizedBox(width: 8),
+                      Text(
+                        '已折叠 $count 条消息',
+                        style: const TextStyle(fontSize: 10.5, color: SoulForgeTheme.ash),
+                      ),
+                    ],
+                    const Spacer(),
+                    if (widget.onUndo != null)
+                      TextButton(
+                        onPressed: widget.onUndo,
+                        style: TextButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                          minimumSize: const Size(0, 28),
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          foregroundColor: SoulForgeTheme.ash,
+                          textStyle: const TextStyle(fontSize: 11),
+                        ),
+                        child: const Text('撤销'),
+                      ),
+                    Icon(
+                      _expanded ? Icons.expand_less : Icons.expand_more,
+                      size: 16,
+                      color: SoulForgeTheme.ash,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 0, 12, 10),
+              child: SelectableText(
+                body,
+                maxLines: _expanded ? null : 2,
+                style: TextStyle(
+                  fontSize: 12,
+                  height: 1.55,
+                  color: const Color(0xFFC6CBDA).withValues(alpha: _expanded ? 1 : 0.85),
+                ),
+              ),
+            ),
+          ],
         ),
       ),
     );

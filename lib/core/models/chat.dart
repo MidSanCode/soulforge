@@ -3,6 +3,39 @@ import 'dart:convert';
 /// 消息角色，与 ST 的 `is_user` / `is_system` 语义对齐。
 enum MessageRole { system, user, assistant }
 
+/// 对话风格。
+///
+/// 同一张角色卡可以有两种聊法：
+/// - [roleplay]：对话模式（默认），写小说式的长回复，带动作与环境描写；
+/// - [chat]：聊天模式，像微信/QQ 那样一两句话来回，不要大段文本。
+///
+/// 存在 `ChatSession.metadata['mode']` 里而不是新加数据库字段：
+/// SQLite 那份表是显式列映射的，加字段就要写迁移；metadata 本来就是
+/// JSON blob，JSON / IndexedDB / SQLite 三种存储都能原样带走。
+enum ChatMode {
+  /// 对话（角色扮演）模式。
+  roleplay,
+
+  /// 聊天（即时通讯）模式。
+  chat,
+}
+
+extension ChatModeInfo on ChatMode {
+  String get id => name;
+
+  String get label => this == ChatMode.chat ? '聊天模式' : '对话模式';
+
+  /// 一句话说明，用在菜单和提示里。
+  String get hint => this == ChatMode.chat
+      ? '像聊天软件一样，回复很短'
+      : '像小说一样，可以写动作和长段落';
+
+  bool get isChat => this == ChatMode.chat;
+
+  static ChatMode parse(String? raw) =>
+      raw == ChatMode.chat.name ? ChatMode.chat : ChatMode.roleplay;
+}
+
 /// 单条消息。
 ///
 /// 支持「滑动」候选（swipes）：同一位置可以有多条备选回复，
@@ -17,9 +50,12 @@ class ChatMessage {
     this.name = '',
     this.sendDate = 0,
     this.isEdited = false,
-    this.extra = const <String, dynamic>{},
+    Map<String, dynamic>? extra,
     this.hidden = false,
-  }) : swipes = swipes ?? <String>[content];
+  })  : swipes = swipes ?? <String>[content],
+        // 不能给 `const {}`：压缩、工具调用、生图都会往 extra 里写东西，
+        // 拿到一个不可变 map 就会在运行时抛「Cannot modify unmodifiable map」。
+        extra = extra ?? <String, dynamic>{};
 
   String id;
   MessageRole role;
@@ -211,6 +247,19 @@ class ChatSession {
   String folder;
 
   int get messageCount => messages.length;
+
+  /// 对话风格（对话 / 聊天）。默认对话模式，旧对话读出来也是它。
+  ChatMode get mode => ChatModeInfo.parse(metadata['mode']?.toString());
+
+  set mode(ChatMode value) {
+    if (value == ChatMode.roleplay) {
+      metadata.remove('mode'); // 默认值不落盘，导出给 ST 时少一个无用字段
+    } else {
+      metadata['mode'] = value.id;
+    }
+  }
+
+  bool get isChatMode => mode == ChatMode.chat;
 
   String get displayTitle {
     if (title.trim().isNotEmpty) return title;

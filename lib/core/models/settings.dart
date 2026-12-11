@@ -3,6 +3,7 @@ import 'dart:convert';
 /// 后端 API 类型。
 enum ApiBackend {
   openai, // OpenAI 兼容 /chat/completions
+  openaiResponses, // OpenAI Responses API /responses
   claude, // Anthropic Messages API
   gemini, // Google Generative Language API
   ollama, // Ollama /api/chat
@@ -16,6 +17,8 @@ extension ApiBackendLabel on ApiBackend {
     switch (this) {
       case ApiBackend.openai:
         return 'OpenAI 兼容';
+      case ApiBackend.openaiResponses:
+        return 'OpenAI Responses';
       case ApiBackend.claude:
         return 'Anthropic Claude';
       case ApiBackend.gemini:
@@ -34,6 +37,8 @@ extension ApiBackendLabel on ApiBackend {
   String get defaultBaseUrl {
     switch (this) {
       case ApiBackend.openai:
+        return 'https://api.openai.com/v1';
+      case ApiBackend.openaiResponses:
         return 'https://api.openai.com/v1';
       case ApiBackend.claude:
         return 'https://api.anthropic.com/v1';
@@ -54,6 +59,8 @@ extension ApiBackendLabel on ApiBackend {
     switch (this) {
       case ApiBackend.openai:
         return 'gpt-4o-mini';
+      case ApiBackend.openaiResponses:
+        return 'gpt-4.1-mini';
       case ApiBackend.claude:
         return 'claude-sonnet-4-20250514';
       case ApiBackend.gemini:
@@ -71,7 +78,11 @@ extension ApiBackendLabel on ApiBackend {
 
   bool get supportsStreaming => this != ApiBackend.kobold;
 
-  bool get needsApiKey => this == ApiBackend.openai || this == ApiBackend.claude || this == ApiBackend.gemini;
+  bool get needsApiKey =>
+      this == ApiBackend.openai ||
+      this == ApiBackend.openaiResponses ||
+      this == ApiBackend.claude ||
+      this == ApiBackend.gemini;
 }
 
 /// 一个后端连接配置。
@@ -90,9 +101,16 @@ class ConnectionProfile {
     this.extraBody = const <String, dynamic>{},
     this.isDefault = false,
     this.proxyUrl = '',
+    this.httpProxy = '',
+    this.skipSslVerify = false,
     this.requestTimeoutSeconds = 180,
+    bool? supportsVision,
   })  : baseUrl = baseUrl ?? backend.defaultBaseUrl,
-        model = model ?? backend.defaultModel;
+        model = model ?? backend.defaultModel,
+        supportsVision = supportsVision ??
+            (backend == ApiBackend.claude ||
+                backend == ApiBackend.gemini ||
+                backend == ApiBackend.openaiResponses);
 
   String id;
   String name;
@@ -106,8 +124,32 @@ class ConnectionProfile {
   Map<String, String> extraHeaders;
   Map<String, dynamic> extraBody;
   bool isDefault;
+
+  /// 跨域代理（网页版用）：把请求地址改写成转发服务的地址。
+  ///
+  /// 这是「URL 重写」，不是真正的网络代理——桌面端不需要它。
   String proxyUrl;
+
+  /// 真实 HTTP 代理（桌面 / 移动端用），例如 `127.0.0.1:7890`。
+  ///
+  /// 走 `HttpClient.findProxy`，HTTPS 目标由客户端自己发 CONNECT 隧道。
+  /// 支持 `user:pass@host:port` 形式的认证；SOCKS 暂不支持。
+  String httpProxy;
+
+  /// 不校验 TLS 证书。
+  ///
+  /// 给自签证书的自建服务、会做 MITM 的公司代理用。默认关——关掉它
+  /// 意味着这条渠道上的流量不再能防中间人，界面上要说清楚。
+  bool skipSslVerify;
+
+  /// 单次请求的超时（秒）。流式输出按「多久没新数据」算。
   int requestTimeoutSeconds;
+
+  /// 这个连接背后的模型是否支持图片输入。
+  ///
+  /// 只是「提示性」开关：关掉也会照常把图发出去（有人用的模型支持视觉
+  /// 但忘了勾），界面据此给一句提醒，不做硬拦截。
+  bool supportsVision;
 
   String get effectiveBaseUrl {
     var url = baseUrl.trim();
@@ -131,7 +173,10 @@ class ConnectionProfile {
     Map<String, dynamic>? extraBody,
     bool? isDefault,
     String? proxyUrl,
+    String? httpProxy,
+    bool? skipSslVerify,
     int? requestTimeoutSeconds,
+    bool? supportsVision,
   }) {
     return ConnectionProfile(
       id: id,
@@ -147,7 +192,10 @@ class ConnectionProfile {
       extraBody: extraBody ?? this.extraBody,
       isDefault: isDefault ?? this.isDefault,
       proxyUrl: proxyUrl ?? this.proxyUrl,
+      httpProxy: httpProxy ?? this.httpProxy,
+      skipSslVerify: skipSslVerify ?? this.skipSslVerify,
       requestTimeoutSeconds: requestTimeoutSeconds ?? this.requestTimeoutSeconds,
+      supportsVision: supportsVision ?? this.supportsVision,
     );
   }
 
@@ -165,7 +213,10 @@ class ConnectionProfile {
         'extraBody': extraBody,
         'isDefault': isDefault,
         'proxyUrl': proxyUrl,
+        'httpProxy': httpProxy,
+        'skipSslVerify': skipSslVerify,
         'requestTimeoutSeconds': requestTimeoutSeconds,
+        'supportsVision': supportsVision,
       };
 
   factory ConnectionProfile.fromJson(Map<String, dynamic> json) {
@@ -191,10 +242,71 @@ class ConnectionProfile {
           : <String, dynamic>{},
       isDefault: json['isDefault'] == true,
       proxyUrl: (json['proxyUrl'] ?? '').toString(),
+      httpProxy: (json['httpProxy'] ?? '').toString(),
+      skipSslVerify: json['skipSslVerify'] == true,
       requestTimeoutSeconds: (json['requestTimeoutSeconds'] as num?)?.toInt() ?? 180,
+      supportsVision: json['supportsVision'] is bool
+          ? json['supportsVision'] as bool
+          : null,
     );
   }
 }
+
+/// 把「一行一个请求头」的文本解析成 Map。
+///
+/// 支持三种写法，都是为了让人能直接从文档里复制粘贴：
+///
+/// ```
+/// X-Title: SillyTavern          ← 冒号
+/// HTTP-Referer=https://a.com    ← 等号（OpenRouter 文档里就长这样）
+/// {"X-Title": "SillyTavern"}    ← 整段 JSON（从别处抄配置时最常见）
+/// ```
+///
+/// 空行和 `#` 开头的行忽略；键名里的空格会被去掉（`Content-Type : x`
+/// 这种手滑很常见），值保持原样——有的签名头对空格敏感。
+Map<String, String> parseHeaderLines(String raw) {
+  final text = raw.trim();
+  if (text.isEmpty) return <String, String>{};
+
+  if (text.startsWith('{')) {
+    try {
+      final json = jsonDecode(text);
+      if (json is Map) {
+        return <String, String>{
+          for (final e in json.entries)
+            e.key.toString().trim(): e.value.toString(),
+        }..removeWhere((k, _) => k.isEmpty);
+      }
+    } catch (_) {
+      // 不是合法 JSON，退回按行解析
+    }
+  }
+
+  final out = <String, String>{};
+  for (final line in const LineSplitter().convert(text)) {
+    final trimmed = line.trim();
+    if (trimmed.isEmpty || trimmed.startsWith('#')) continue;
+    final colon = trimmed.indexOf(':');
+    final equals = trimmed.indexOf('=');
+    int split;
+    if (colon > 0 && (equals < 0 || colon < equals)) {
+      split = colon;
+    } else if (equals > 0) {
+      split = equals;
+    } else {
+      continue;
+    }
+    final key = trimmed.substring(0, split).trim();
+    final value = trimmed.substring(split + 1).trim();
+    if (key.isEmpty) continue;
+    out[key] = value;
+  }
+  return out;
+}
+
+/// 把请求头 Map 还原成「一行一个」的文本，用于编辑框回填。
+String formatHeaderLines(Map<String, String> headers) =>
+    headers.entries.map((e) => '${e.key}: ${e.value}').join('\n');
 
 /// 应用级全局设置。
 /// 模型单价，单位「美元 / 每百万 token」。
@@ -274,6 +386,7 @@ class AppSettings {
     this.quotaWarnRatio = 0.8,
     this.modelQuotas = const <String, int>{},
     this.modelPrices = const <String, ModelPricing>{},
+    this.chatSplitReplies = true,
   }) : extensionSettings = extensionSettings ?? <String, dynamic>{};
 
   String userName;
@@ -359,6 +472,12 @@ class AppSettings {
   /// 分模型单价（美元 / 每百万 token），用于估算费用。没配就只统计 token。
   Map<String, ModelPricing> modelPrices;
 
+  /// 是否把一条回复按分隔符拆成几个气泡显示。
+  ///
+  /// 只影响展示：存储里仍然是一条消息，重新生成 / 切换 swipes / 删除
+  /// 都还挂在同一条上，不会因为「拆成三条」而各自为政。
+  bool chatSplitReplies;
+
   Map<String, dynamic> toJson() => <String, dynamic>{
         'userName': userName,
         'activePersonaId': activePersonaId,
@@ -405,6 +524,7 @@ class AppSettings {
         'modelPrices': modelPrices.map(
           (key, value) => MapEntry<String, dynamic>(key, value.toJson()),
         ),
+        'chatSplitReplies': chatSplitReplies,
       };
 
   String toJsonString() => const JsonEncoder.withIndent('  ').convert(toJson());
@@ -461,6 +581,7 @@ class AppSettings {
         quotaWarnRatio: (json['quotaWarnRatio'] as num?)?.toDouble() ?? 0.8,
         modelQuotas: _intMap(json['modelQuotas']),
         modelPrices: _priceMap(json['modelPrices']),
+        chatSplitReplies: json['chatSplitReplies'] != false,
       );
 
   static Map<String, int> _intMap(dynamic raw) {

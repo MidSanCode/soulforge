@@ -79,6 +79,7 @@ abstract class PluginHostApi {
     String description,
     List<PluginToolParam> params,
     required String jsFunctionName,
+    List<PluginPermission> requires,
   });
 
   // ---------- 联网搜索 ----------
@@ -89,6 +90,16 @@ abstract class PluginHostApi {
   /// 用正则啃 HTML 的插件改一次就崩一次。插件只负责决定「搜什么」和
   /// 「怎么把结果讲给模型听」。
   Future<PluginSearchResponse> searchWeb(String query, {int limit = 5});
+
+  /// GitHub 搜索（走官方 REST API，不抓网页）。
+  ///
+  /// [type] 取 `repositories` / `issues` / `users` / `code`；
+  /// `code` 必须配 token，GitHub 不接受匿名调用。
+  Future<PluginSearchResponse> searchGithub(
+    String query, {
+    String type = 'repositories',
+    int limit = 5,
+  });
 
   // ---------- 网络 ----------
 

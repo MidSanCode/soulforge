@@ -14,6 +14,7 @@ import '../models/chat.dart';
 import '../models/settings.dart';
 import '../search/search_service.dart';
 import 'plugin_host_api.dart';
+import 'plugin_log.dart';
 import 'plugin_manifest.dart';
 import 'plugin_permissions.dart';
 
@@ -70,10 +71,19 @@ class PluginHostImpl implements PluginHostApi {
   final List<String> _registeredHandlers = <String>[];
   final List<String> _registeredCommands = <String>[];
   final List<PluginTool> _registeredTools = <PluginTool>[];
-  final List<String> _logLines = <String>[];
 
-  /// 插件运行日志。
-  List<String> get logs => List<String>.unmodifiable(_logLines);
+  /// 宿主侧日志。
+  ///
+  /// 以前这里只有一个 `List<String>`，而且**只有插件的 `soulforge.log()`
+  /// 会往里写**：宿主自己发现的失败（权限拒绝、搜索服务没接、HTTP 报错）
+  /// 全都只往返回值里塞，用户点「日志」看到的是空白，只能靠猜。
+  final PluginLogBuffer _log = PluginLogBuffer();
+
+  /// 插件运行日志（纯文本，兼容老接口）。
+  List<String> get logs => _log.lines;
+
+  /// 结构化日志（UI 用来分级筛选）。
+  List<PluginLogEntry> get logEntries => _log.entries;
 
   // ---------- 角色 ----------
 
@@ -227,16 +237,20 @@ class PluginHostImpl implements PluginHostApi {
     String description = '',
     List<PluginToolParam> params = const <PluginToolParam>[],
     required String jsFunctionName,
+    List<PluginPermission> requires = const <PluginPermission>[],
   }) {
     guard.require(PluginPermission.aiTools);
     if (name.trim().isEmpty || jsFunctionName.trim().isEmpty) {
       throw ArgumentError('工具名与实现函数名都不能为空');
     }
+    // `requires` 以前根本没接：清单里给工具写的额外权限要求（比如搜索工具
+    // 要 network）在注册时被丢掉，等于形同虚设。宿主二次校验因此永远通过。
     _registeredTools.add(PluginTool(
       name: name.trim(),
       description: description,
       jsFunction: jsFunctionName.trim(),
       params: params,
+      requires: requires,
     ));
   }
 
@@ -512,15 +526,40 @@ class PluginHostImpl implements PluginHostApi {
     );
   }
 
+  @override
+  Future<PluginSearchResponse> searchGithub(
+    String query, {
+    String type = 'repositories',
+    int limit = 5,
+  }) async {
+    guard.require(PluginPermission.network);
+    final service = search;
+    if (service == null) {
+      return PluginSearchResponse(
+        ok: false,
+        query: query,
+        error: '宿主没有初始化搜索服务',
+      );
+    }
+    // GitHub 不需要「配置好搜索后端」：它走的是自己的 API，
+    // 换网页搜索引擎不该影响它能不能用。
+    final response = await service.searchGithub(query, type: type, limit: limit);
+    return PluginSearchResponse(
+      ok: response.ok,
+      query: response.query,
+      results: response.hits
+          .map((h) => PluginSearchHit(title: h.title, url: h.url, snippet: h.snippet))
+          .toList(),
+      error: response.error,
+      text: response.toPlainText(),
+    );
+  }
+
   // ---------- 日志 ----------
 
   @override
   void log(String level, String message) {
-    final line = '[${DateTime.now().toIso8601String()}] [$level] $message';
-    _logLines.add(line);
-    if (_logLines.length > 500) {
-      _logLines.removeRange(0, _logLines.length - 500);
-    }
+    _log.add(PluginLogLevelInfo.parse(level), message);
   }
 
   @override

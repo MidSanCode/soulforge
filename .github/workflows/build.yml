@@ -45,6 +45,11 @@ concurrency:
 
 env:
   FLUTTER_VERSION: '3.44.4'
+  # 「关于」页的版本信息来源。AppInfo 用 String.fromEnvironment 读这些值，
+  # 所以必须在**编译期**传进去，运行时改不了。
+  # prepare job 从 pubspec 的 version 字段拆出 semver 与 build number。
+  # 注意：env 块里不能直接用 needs.*（job 级才能用），
+  # 所以各 job 在自己的 step 里拼参数（见各构建步骤）。
 
 jobs:
   # ---------- 准备：算版本号 ----------
@@ -54,6 +59,7 @@ jobs:
     outputs:
       version: ${{ steps.ver.outputs.version }}
       semver: ${{ steps.ver.outputs.semver }}
+      build_no: ${{ steps.ver.outputs.build_no }}
       tag: ${{ steps.ver.outputs.tag }}
       short_sha: ${{ steps.ver.outputs.short_sha }}
     steps:
@@ -68,6 +74,7 @@ jobs:
           [ "$BUILD_NO" = "$RAW" ] && BUILD_NO=""
           echo "version=$RAW" >> "$GITHUB_OUTPUT"
           echo "semver=$SEMVER" >> "$GITHUB_OUTPUT"
+          echo "build_no=$BUILD_NO" >> "$GITHUB_OUTPUT"
           # tag 触发时用 tag 名，手动触发时用 v<版本>-build.<run_number>，
           # 避免和已有 tag 撞车
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
@@ -106,7 +113,7 @@ jobs:
       - name: 构建 APK
         # 项目没有配置正式签名，release 会退化成 debug keystore 签名，
         # 产物可以直接装到手机上测试。
-        run: flutter build apk --release
+        run: flutter build apk --release --dart-define=SF_VERSION=${{ needs.prepare.outputs.semver }} --dart-define=SF_BUILD=${{ needs.prepare.outputs.build_no }} --dart-define=SF_COMMIT=${{ needs.prepare.outputs.short_sha }} --dart-define=SF_CHANNEL=ci
 
       - name: 重命名产物
         run: |
@@ -139,7 +146,7 @@ jobs:
       - run: flutter pub get
 
       - name: 构建
-        run: flutter build windows --release
+        run: flutter build windows --release --dart-define=SF_VERSION=${{ needs.prepare.outputs.semver }} --dart-define=SF_BUILD=${{ needs.prepare.outputs.build_no }} --dart-define=SF_COMMIT=${{ needs.prepare.outputs.short_sha }} --dart-define=SF_CHANNEL=ci
 
       - name: 打包
         shell: pwsh
@@ -181,7 +188,7 @@ jobs:
       - run: flutter pub get
 
       - name: 构建
-        run: flutter build linux --release
+        run: flutter build linux --release --dart-define=SF_VERSION=${{ needs.prepare.outputs.semver }} --dart-define=SF_BUILD=${{ needs.prepare.outputs.build_no }} --dart-define=SF_COMMIT=${{ needs.prepare.outputs.short_sha }} --dart-define=SF_CHANNEL=ci
 
       - name: 打包
         run: |
@@ -221,7 +228,7 @@ jobs:
           CODE_SIGNING_ALLOWED: 'NO'
           CODE_SIGNING_REQUIRED: 'NO'
           CODE_SIGN_IDENTITY: ''
-        run: flutter build macos --release
+        run: flutter build macos --release --dart-define=SF_VERSION=${{ needs.prepare.outputs.semver }} --dart-define=SF_BUILD=${{ needs.prepare.outputs.build_no }} --dart-define=SF_COMMIT=${{ needs.prepare.outputs.short_sha }} --dart-define=SF_CHANNEL=ci
 
       - name: 打包
         # 用 ditto 而不是 zip：.app 里有符号链接，zip 会破坏它们
@@ -259,7 +266,7 @@ jobs:
       - run: flutter pub get
 
       - name: 构建（不签名）
-        run: flutter build ios --release --no-codesign
+        run: flutter build ios --release --no-codesign --dart-define=SF_VERSION=${{ needs.prepare.outputs.semver }} --dart-define=SF_BUILD=${{ needs.prepare.outputs.build_no }} --dart-define=SF_COMMIT=${{ needs.prepare.outputs.short_sha }} --dart-define=SF_CHANNEL=ci
 
       - name: 打包成未签名 ipa
         # 未签名 ipa 不能直接装：要么用 AltStore/Sideloadly 侧载，
@@ -301,7 +308,7 @@ jobs:
       - name: 构建
         # Flutter 要求 base-href 以 / 开头且以 / 结尾，`./` 会被直接拒绝。
         # 部署到 GitHub Pages 的 /soulforge/ 子路径时，把这里改成 /soulforge/。
-        run: flutter build web --release --base-href=/
+        run: flutter build web --release --base-href=/ --dart-define=SF_VERSION=${{ needs.prepare.outputs.semver }} --dart-define=SF_BUILD=${{ needs.prepare.outputs.build_no }} --dart-define=SF_COMMIT=${{ needs.prepare.outputs.short_sha }} --dart-define=SF_CHANNEL=ci
 
       - name: 打包
         run: |
@@ -373,3 +380,7 @@ jobs:
               --notes "$NOTES" \
               --target "$GITHUB_SHA"
           fi
+
+
+
+

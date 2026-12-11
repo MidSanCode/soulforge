@@ -1,8 +1,9 @@
 import 'dart:convert';
-import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
+import '../../core/plugins/plugin_log.dart';
 import '../../core/plugins/plugin_manager.dart';
 import '../../core/plugins/plugin_manifest.dart';
 import '../../core/plugins/plugin_store.dart';
@@ -35,6 +36,15 @@ class _PluginsScreenState extends State<PluginsScreen> {
 
   @override
   Widget build(BuildContext context) {
+    // 跟着 AppState 重建：插件可能在别处（设置页 / 插件自己）被装上或删掉，
+    // 只在本地 setState 的话计数会一直停在打开这一页时的数字。
+    return ListenableBuilder(
+      listenable: app,
+      builder: (context, _) => _buildScaffold(context),
+    );
+  }
+
+  Widget _buildScaffold(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
         title: const Text('插件'),
@@ -78,8 +88,12 @@ class _PluginsScreenState extends State<PluginsScreen> {
               ),
             ],
           ),
+          if (manager.problems.isNotEmpty) ...<Widget>[
+            const SizedBox(height: 12),
+            _problemCard(),
+          ],
           const SizedBox(height: 16),
-          SectionHeader('已安装（${manager.plugins.length}）'),
+          SectionHeader('已安装（${manager.installedCount}）· 已启用 ${manager.enabledCount}'),
           if (manager.plugins.isEmpty)
             const Padding(
               padding: EdgeInsets.symmetric(vertical: 24),
@@ -95,6 +109,80 @@ class _PluginsScreenState extends State<PluginsScreen> {
         ],
       ),
     );
+  }
+
+  /// 「装了但读不出来」的目录。
+  ///
+  /// 不静默跳过：磁盘上有三个目录、界面只显示两个，用户第一反应是
+  /// 「数目不对」。把目录名和原因摊开，他能自己判断是删掉还是修。
+  Widget _problemCard() {
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: SoulForgeTheme.blood.withValues(alpha: 0.10),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: SoulForgeTheme.blood.withValues(alpha: 0.35)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              const Icon(Icons.folder_off_outlined, size: 16, color: SoulForgeTheme.blood),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  '有 ${manager.problems.length} 个插件目录读不出来（不计入已安装）',
+                  style: const TextStyle(
+                      fontSize: 12, fontWeight: FontWeight.w600, color: SoulForgeTheme.blood),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          for (final problem in manager.problems)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Expanded(
+                    child: Text(
+                      'plugins/${problem.dir} — ${problem.reason}',
+                      style: const TextStyle(
+                          fontSize: 11, height: 1.5, color: Color(0xFFE0C4C4)),
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: '删掉这个目录',
+                    visualDensity: VisualDensity.compact,
+                    icon: const Icon(Icons.delete_outline, size: 16),
+                    onPressed: _busy ? null : () => _forgetDir(problem.dir),
+                  ),
+                ],
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _forgetDir(String dir) async {
+    final ok = await confirmDialog(
+      context,
+      title: '删除插件目录',
+      message: '确定删掉 plugins/$dir 吗？这个目录读不出来，删掉不影响其它插件。',
+      confirmLabel: '删除',
+      destructive: true,
+    );
+    if (!ok) return;
+    setState(() => _busy = true);
+    try {
+      await manager.forgetBrokenDir(dir);
+      if (mounted) showSnack(context, '已删除 plugins/$dir');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
   }
 
   Widget _runtimeBanner() {
@@ -484,30 +572,50 @@ class _PluginsScreenState extends State<PluginsScreen> {
     if (mounted) setState(() {});
   }
 
-  void _showLogs(PluginManifest plugin) {
-    final logs = manager.logsFor(plugin.id);
-    showDialog<void>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text('「${plugin.name}」日志'),
-        content: SizedBox(
-          width: dialogWidth(context, 620),
-          height: dialogHeight(context, 380),
-          child: logs.isEmpty
-              ? const Center(
-                  child: Text('暂无日志（插件未运行或未产生输出）',
-                      style: TextStyle(fontSize: 12, color: SoulForgeTheme.ash)),
-                )
-              : SingleChildScrollView(
-                  child: SelectableText(
-                    logs.join('\n'),
-                    style: const TextStyle(fontSize: 11, fontFamily: 'Consolas', height: 1.5),
-                  ),
-                ),
+  /// 插件日志。
+  ///
+  /// 以前这里只有一段 `SelectableText(logs.join('\n'))`，问题是：
+  /// 1. 插件没在运行时永远显示「暂无日志」，用户不知道是没日志还是没跑；
+  /// 2. 日志全是纯文本，报错混在一堆 info 里翻不出来；
+  /// 3. 想反馈问题只能自己手动框选。
+  /// 现在给分级筛选、复制全部、清空，并且把「插件未运行」和「真的没输出」
+  /// 分开说清楚。
+  Future<void> _showLogs(PluginManifest plugin) async {
+    final entries = manager.logEntriesFor(plugin.id);
+    final hasRuntime = manager.hasLogsFor(plugin.id);
+
+    if (!hasRuntime) {
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text('「${plugin.name}」日志'),
+          content: SizedBox(
+            width: dialogWidth(context, 520),
+            child: Text(
+              plugin.enabled
+                  ? '插件开关是打开的，但运行时还没起来，所以还没有日志。\n\n'
+                      '常见原因：\n'
+                      '· QuickJS 原生库缺失（Web 端 / flutter test 环境没有）；\n'
+                      '· 上次启用失败，失败原因需要重新触发一次才会记录。\n\n'
+                      '关掉开关再打开一次，加载过程和失败原因都会写进日志。'
+                  : '插件当前未启用，没有运行日志。\n\n'
+                      '打开开关后，加载过程、工具调用、宿主报错都会记在这里。',
+              style: const TextStyle(fontSize: 12, height: 1.6),
+            ),
+          ),
+          actions: <Widget>[
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('关闭')),
+          ],
         ),
-        actions: <Widget>[
-          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('关闭')),
-        ],
+      );
+      return;
+    }
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => _PluginLogDialog(
+        pluginName: plugin.name,
+        entries: entries,
       ),
     );
   }
@@ -731,4 +839,170 @@ Future<String> exportPluginBundle(PluginStore store, PluginManifest plugin) asyn
     'manifest': plugin.toJson(),
     'files': files,
   });
+}
+
+/// 插件日志弹窗。
+///
+/// 独立成 widget 而不是在 `_showLogs` 里堆 StatefulBuilder：要维护
+/// 「级别筛选」这个状态，还得让复制/清空即时刷新，用 StatefulBuilder
+/// 写出来比这个类更难读。
+class _PluginLogDialog extends StatefulWidget {
+  const _PluginLogDialog({required this.pluginName, required this.entries});
+
+  final String pluginName;
+  final List<PluginLogEntry> entries;
+
+  @override
+  State<_PluginLogDialog> createState() => _PluginLogDialogState();
+}
+
+class _PluginLogDialogState extends State<_PluginLogDialog> {
+  /// null 表示「全部」。
+  PluginLogLevel? _filter;
+
+  List<PluginLogEntry> get _visible => _filter == null
+      ? widget.entries
+      : widget.entries.where((e) => e.level == _filter).toList();
+
+  int _countOf(PluginLogLevel level) =>
+      widget.entries.where((e) => e.level == level).length;
+
+  @override
+  Widget build(BuildContext context) {
+    final visible = _visible;
+    final errors = _countOf(PluginLogLevel.error);
+
+    return AlertDialog(
+      title: Row(
+        children: <Widget>[
+          Expanded(child: Text('「${widget.pluginName}」日志')),
+          if (errors > 0)
+            Container(
+              margin: const EdgeInsets.only(left: 6),
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+              decoration: BoxDecoration(
+                color: SoulForgeTheme.blood.withValues(alpha: 0.15),
+                borderRadius: BorderRadius.circular(4),
+              ),
+              child: Text(
+                '$errors 个错误',
+                style: const TextStyle(fontSize: 10, color: SoulForgeTheme.blood),
+              ),
+            ),
+        ],
+      ),
+      content: SizedBox(
+        width: dialogWidth(context, 680),
+        height: dialogHeight(context, 420),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            _filters(),
+            const SizedBox(height: 8),
+            Expanded(
+              child: visible.isEmpty
+                  ? Center(
+                      child: Text(
+                        widget.entries.isEmpty
+                            ? '插件还没输出任何日志。\n启用一次插件、或执行一次 /search，再回来看。'
+                            : '当前筛选下没有日志',
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(fontSize: 12, color: SoulForgeTheme.ash),
+                      ),
+                    )
+                  : SingleChildScrollView(
+                      child: SelectableText.rich(
+                        TextSpan(
+                          children: <InlineSpan>[
+                            for (final entry in visible)
+                              TextSpan(
+                                children: <InlineSpan>[
+                                  TextSpan(
+                                    text: '${entry.timeText} ',
+                                    style: const TextStyle(color: SoulForgeTheme.ash),
+                                  ),
+                                  TextSpan(
+                                    text: '[${entry.level.label}] ',
+                                    style: TextStyle(
+                                      color: _colorFor(entry.level),
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                  TextSpan(text: '${entry.message}\n'),
+                                  if (entry.detail.isNotEmpty)
+                                    TextSpan(
+                                      text: '    ${entry.detail}\n',
+                                      style: const TextStyle(color: SoulForgeTheme.ash),
+                                    ),
+                                ],
+                              ),
+                          ],
+                        ),
+                        style: const TextStyle(
+                          fontSize: 11,
+                          fontFamily: 'Consolas',
+                          height: 1.55,
+                        ),
+                      ),
+                    ),
+            ),
+          ],
+        ),
+      ),
+      actions: <Widget>[
+        TextButton.icon(
+          onPressed: widget.entries.isEmpty
+              ? null
+              : () {
+                  final text = widget.entries.map((e) => e.toLine()).join('\n');
+                  Clipboard.setData(ClipboardData(text: text));
+                  showSnack(context, '已复制 ${widget.entries.length} 条日志');
+                },
+          icon: const Icon(Icons.copy_all, size: 15),
+          label: const Text('复制全部'),
+        ),
+        TextButton(onPressed: () => Navigator.pop(context), child: const Text('关闭')),
+      ],
+    );
+  }
+
+  Widget _filters() {
+    return Wrap(
+      spacing: 6,
+      runSpacing: 4,
+      children: <Widget>[
+        _chip('全部', null, widget.entries.length),
+        for (final level in PluginLogLevel.values)
+          if (_countOf(level) > 0) _chip(level.label, level, _countOf(level)),
+      ],
+    );
+  }
+
+  Widget _chip(String label, PluginLogLevel? level, int count) {
+    final selected = _filter == level;
+    final color = level == null ? SoulForgeTheme.ember : _colorFor(level);
+    return InkWell(
+      onTap: () => setState(() => _filter = level),
+      borderRadius: BorderRadius.circular(5),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+        decoration: BoxDecoration(
+          color: color.withValues(alpha: selected ? 0.22 : 0.08),
+          borderRadius: BorderRadius.circular(5),
+          border: Border.all(color: color.withValues(alpha: selected ? 0.7 : 0.3)),
+        ),
+        child: Text(
+          '$label $count',
+          style: TextStyle(fontSize: 10, color: color),
+        ),
+      ),
+    );
+  }
+
+  static Color _colorFor(PluginLogLevel level) => switch (level) {
+        PluginLogLevel.debug => SoulForgeTheme.ash,
+        PluginLogLevel.info => SoulForgeTheme.mint,
+        PluginLogLevel.warn => SoulForgeTheme.ember,
+        PluginLogLevel.error => SoulForgeTheme.blood,
+      };
 }

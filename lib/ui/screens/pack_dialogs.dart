@@ -84,6 +84,7 @@ class _ExportPackDialogState extends State<ExportPackDialog> {
                           loader: () => app.characters.readAvatar(widget.character.id),
                           name: widget.character.name,
                           size: 52,
+                          revision: app.avatarRevisionOf(widget.character.id),
                         ),
                         const SizedBox(width: 14),
                         Expanded(

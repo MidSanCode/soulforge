@@ -5,12 +5,14 @@ import 'package:flutter/material.dart';
 import '../../core/api/llm_client.dart';
 import '../../core/iteration/character_forge_service.dart';
 import '../../core/iteration/iteration_record.dart';
+import '../../core/media/image_transcode.dart';
 import '../../core/media/imagegen/avatar_prompt.dart';
 import '../../core/media/imagegen/avatar_service.dart';
 import '../../core/media/imagegen/image_gen_service.dart';
 import '../../core/models/character.dart';
 import '../../state/app_state.dart';
 import '../theme.dart';
+import '../widgets/avatar.dart';
 import '../widgets/avatar_gen_dialog.dart';
 import '../widgets/common.dart';
 
@@ -165,10 +167,21 @@ class _CharacterForgeScreenState extends State<CharacterForgeScreen> {
       ),
     );
     if (result == null || !mounted) return;
+
+    // 角色卡只能写 PNG，生图接口给的不一定是 PNG，先转一道
+    final Uint8List png;
+    try {
+      png = await ensurePngAvatar(result.bytes);
+    } on AvatarImageException catch (e) {
+      if (mounted) setState(() => _error = '形象用不了：${e.message}');
+      return;
+    }
+    if (!mounted) return;
     setState(() {
-      _avatarBytes = result.bytes;
+      _avatarBytes = png;
       _avatarPrompt = result.prompt;
       _avatarStyle = result.style;
+      _error = null;
     });
   }
 
@@ -310,6 +323,23 @@ class _CharacterForgeScreenState extends State<CharacterForgeScreen> {
                 ),
             ],
             const SizedBox(height: 16),
+            // 生成完得让用户看见那张图：以前只把按钮文字从「生成形象」
+            // 改成「已生成形象」，图长什么样完全不知道，等于白生成。
+            if (_avatarBytes != null) ...<Widget>[
+              Row(
+                children: <Widget>[
+                  CharacterAvatar(bytes: _avatarBytes, name: _buildCard().name, size: 64),
+                  const SizedBox(width: 12),
+                  const Expanded(
+                    child: Text(
+                      '形象已生成，保存角色时会一起写入',
+                      style: TextStyle(fontSize: 11, color: SoulForgeTheme.ash, height: 1.5),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 14),
+            ],
             Row(
               children: <Widget>[
                 ElevatedButton.icon(

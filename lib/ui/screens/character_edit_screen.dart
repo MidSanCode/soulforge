@@ -2,6 +2,7 @@ import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 
+import '../../core/media/image_transcode.dart';
 import '../../core/media/imagegen/avatar_prompt.dart';
 import '../../core/media/imagegen/avatar_service.dart';
 import '../../core/media/imagegen/image_gen_service.dart';
@@ -159,7 +160,10 @@ class _CharacterEditScreenState extends State<CharacterEditScreen>
               child: Stack(
                 children: <Widget>[
                   CharacterAvatar(
-                    loader: () async => _avatarBytes,
+                    // 直接给字节：选图/生成之后 _avatarBytes 一换，预览立刻跟着换。
+                    // 以前这里传的是 loader + name，组件只在「改名」时才重读，
+                    // 换头像反而纹丝不动。
+                    bytes: _avatarBytes,
                     name: _name.text,
                     size: 88,
                   ),
@@ -495,8 +499,18 @@ class _CharacterEditScreenState extends State<CharacterEditScreen>
         ),
       );
       if (result == null || !mounted) return;
+      // 生图接口不保证给 PNG（自定义接口常见 jpg/webp），而角色卡只能
+      // 写进 PNG。这里先转码，转不了就明确告诉用户，别等保存时才炸。
+      final Uint8List png;
+      try {
+        png = await ensurePngAvatar(result.bytes);
+      } on AvatarImageException catch (e) {
+        if (mounted) showSnack(context, '这张图用不了：${e.message}', error: true);
+        return;
+      }
+      if (!mounted) return;
       setState(() {
-        _avatarBytes = result.bytes;
+        _avatarBytes = png;
         _avatarPrompt = result.prompt;
         // 提示词存进角色卡的 extensions：导出/导入都跟着走，
         // 下次打开还能接着改，而不是从零再猜一遍。
@@ -511,8 +525,19 @@ class _CharacterEditScreenState extends State<CharacterEditScreen>
 
   Future<void> _pickAvatar() async {
     final result = await pickFileBytes(extensions: <String>['png', 'jpg', 'jpeg', 'webp']);
-    if (result == null) return;
-    setState(() => _avatarBytes = result.bytes);
+    if (result == null || !mounted) return;
+
+    final Uint8List png;
+    try {
+      png = await ensurePngAvatar(result.bytes);
+    } on AvatarImageException catch (e) {
+      if (mounted) {
+        showSnack(context, '「${result.name}」读不了：${e.message}', error: true);
+      }
+      return;
+    }
+    if (!mounted) return;
+    setState(() => _avatarBytes = png);
   }
 
   Future<void> _editCharacterBook() async {
@@ -558,13 +583,32 @@ class _CharacterEditScreenState extends State<CharacterEditScreen>
           _greetings.where((g) => g.trim().isNotEmpty).toList();
 
     if (widget.isNew) {
-      await widget.appState.addCharacter(_card, avatarBytes: _avatarBytes);
+      await _persist(() => widget.appState.addCharacter(_card, avatarBytes: _avatarBytes));
     } else {
-      await widget.appState.updateCharacter(_card, avatarBytes: _avatarBytes);
+      await _persist(() => widget.appState.updateCharacter(_card, avatarBytes: _avatarBytes));
     }
+  }
 
+  /// 落盘，失败留在本页并说明原因。
+  ///
+  /// 以前这里是裸 await：头像字节不是 PNG（用户选了 jpg、生图接口返回 webp）
+  /// 时 `PngCardCodec.encode` 抛异常，页面既不提示也不关闭，用户看到的就是
+  /// 「设置了头像但什么都没发生」。
+  Future<void> _persist(Future<void> Function() write) async {
+    final messenger = ScaffoldMessenger.of(context);
+    final navigator = Navigator.of(context);
+    try {
+      await write();
+    } catch (e) {
+      if (!mounted) return;
+      showSnack(context, '保存失败：$e', error: true);
+      return;
+    }
     if (!mounted) return;
-    showSnack(context, '已保存 ${_card.name}');
-    Navigator.of(context).pop();
+    // 先关页面再弹提示：SnackBar 挂在 ScaffoldMessenger 上，页面被 pop 之后
+    // 它会换一个 Scaffold 承载，语义树里那批节点跟着搬家，Windows 的无障碍桥
+    // 容易在这一帧报「Nodes left pending」。顺序反过来就没这回事。
+    navigator.pop();
+    showSnackOn(messenger, '已保存 ${_card.name}');
   }
 }

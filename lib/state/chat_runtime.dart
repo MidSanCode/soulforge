@@ -5,19 +5,24 @@ import 'package:flutter/foundation.dart';
 
 import '../core/api/backend_adapter.dart';
 import '../core/api/llm_client.dart';
+import '../core/diagnostics/app_log.dart';
 import '../core/iteration/iteration_record.dart';
 import '../core/iteration/iteration_scheduler.dart';
 import '../core/iteration/iteration_service.dart';
+import '../core/models/attachment.dart';
 import '../core/models/chat.dart';
 import '../core/models/extensions.dart';
 import '../core/models/preset.dart';
 import '../core/models/settings.dart';
+import '../core/prompt/chat_mode.dart';
+import '../core/prompt/context_compressor.dart';
 import '../core/usage/quota.dart';
 import '../core/usage/usage_models.dart';
 import '../core/plugins/plugin_manager.dart';
 import '../core/prompt/group_scheduler.dart';
 import '../core/prompt/macro_engine.dart';
 import '../core/prompt/prompt_builder.dart';
+import '../core/prompt/prompt_image.dart';
 import '../core/prompt/tool_calls.dart';
 import '../core/prompt/tokenizer.dart';
 import '../core/prompt/world_info_scanner.dart';
@@ -55,9 +60,28 @@ class ChatRuntime extends ChangeNotifier {
   dynamic character;
 
   /// 正在流式接收的文本（null 表示空闲）。
+  ///
+  /// 这里存的是**已剥掉工具块**的可见文本。原始缓冲留在
+  /// `_generatePass` 的局部变量里，流结束后才做工具解析。
+  ///
+  /// 为什么在运行时层就剥：模型调用工具时吐的是
+  /// `<tool name="web_search">{"query": ...}</tool>`，而工具解析要等
+  /// 整个流结束。中间这几十个 token 如果原样交给界面，用户就会看到
+  /// 一段内部 JSON 在气泡里一闪而过——像是 AI 把指令说出去了。
+  /// 放在这里剥，两条流式路径（正常生成 / 生成候选）自动都覆盖，
+  /// 不必让每个调用方各记一次。
   String? streamingText;
   bool isGenerating = false;
   String? error;
+  /// 上一次失败的原始信息（界面上折叠显示，日志里也有）。
+  String? errorDetail;
+
+  /// 上一次失败的错误码，例如 `HTTP 401` / `超时` / `网络`。
+  String? errorCode;
+
+  /// 上一次失败的处理建议（可空）。
+  String? errorHint;
+
   TokenUsage? lastUsage;
   int lastPromptTokens = 0;
 
@@ -92,27 +116,121 @@ class ChatRuntime extends ChangeNotifier {
   /// 角色名。
   String get charName => (character?.name as String?) ?? chat.characterName;
 
+  /// 当前是对话模式还是聊天模式。
+  ChatMode get mode => chat.mode;
+
+  /// 记录一次失败：日志里留原始信息，界面上给通俗文案 + 错误码。
+  ///
+  /// 以前这里是 `error = e.toString()`，聊天页顶部就会显示
+  /// `BackendException [401]: invalid api key`——用户看不懂，也
+  /// 不知道要去改什么。现在统一走 [describeApiError]。
+  void _fail(Object e, {String stage = 'chat', ConnectionProfile? connection}) {
+    final info = AppLog.instance.logError(stage, e);
+    error = info.message;
+    errorCode = info.code.isEmpty ? null : info.code;
+
+    var hint = info.hint;
+    // 配了代理还连不上，十有八九是代理进程没起来 / 端口写错。
+    // 直接点名比「检查网络 / 代理」有用得多——用户不用自己想起来配过代理。
+    final proxy = connection?.httpProxy.trim() ?? '';
+    if (proxy.isNotEmpty && (info.code == '网络' || info.code == '超时')) {
+      final extra = '当前渠道走了代理 $proxy，先确认它还在运行、端口没写错。';
+      hint = hint.isEmpty ? extra : '$hint\n$extra';
+    }
+    errorHint = hint.isEmpty ? null : hint;
+    errorDetail = info.detail;
+  }
+
+  /// 记录一次「本地判断」造成的失败（没配连接、额度不够之类）。
+  void _failText(String message, {String stage = 'chat', String? code}) {
+    error = message;
+    errorCode = code;
+    errorHint = null;
+    errorDetail = null;
+    AppLog.instance.warn(stage, message, code: code ?? '');
+  }
+
+  void _clearError() {
+    error = null;
+    errorCode = null;
+    errorHint = null;
+    errorDetail = null;
+  }
+
+  /// 切换对话风格并落盘。
+  Future<void> setMode(ChatMode value) async {
+    if (chat.mode == value) return;
+    chat.mode = value;
+    await appState.saveChat(chat);
+    AppLog.instance.info(
+      'chat',
+      '切换为${value.label}',
+      detail: '对话 ${chat.id} · ${chat.displayTitle}',
+    );
+    notifyListeners();
+  }
+
+  /// 本次回复的 token 上限。
+  ///
+  /// 聊天模式必须真的把上限压下来：光靠提示词里写「不超过 40 字」，
+  /// 模型照样能吐三百字出来，只有 max_tokens 是硬约束。
+  ///
+  /// 但 320 只够挤出一句干巴巴的话，看着像敷衍。现在允许一次连发
+  /// 1~3 条短消息（界面拆成几个气泡），上限放宽到 640——单条仍然很短，
+  /// 总量够用。
+  int _responseBudget(ConnectionProfile connection) {
+    final base = connection.maxResponseTokens;
+    if (!chat.isChatMode) return base;
+    const cap = 640;
+    if (base <= 0) return cap;
+    return base < cap ? base : cap;
+  }
+
+  /// 是否把一条回复按分隔符拆成几个气泡显示。
+  bool get splitReplies => appState.settings.chatSplitReplies;
+
+  Future<void> setSplitReplies(bool value) async {
+    if (appState.settings.chatSplitReplies == value) return;
+    appState.settings.chatSplitReplies = value;
+    await appState.saveSettings();
+    AppLog.instance.info('chat', value ? '开启分条发送' : '关闭分条发送');
+    notifyListeners();
+  }
+
   // ---------- 发送 ----------
 
   /// 发送一条用户消息并触发生成。
-  Future<void> sendMessage(String text, {bool triggerGeneration = true}) async {
+  ///
+  /// [attachments] 里的图片会被写进数据目录（聊天记录只存路径），
+  /// 文档的正文已经抽取好，直接塞进消息里。
+  Future<void> sendMessage(
+    String text, {
+    bool triggerGeneration = true,
+    List<AttachmentDraft> attachments = const <AttachmentDraft>[],
+  }) async {
     final content = text.trim();
-    if (content.isEmpty) return;
+    if (content.isEmpty && attachments.isEmpty) return;
 
-    final processed = applyRegex(
-      content,
-      RegexTarget.userInput,
-      userName: userName,
-      charName: charName,
-    );
+    final processed = content.isEmpty
+        ? ''
+        : applyRegex(
+            content,
+            RegexTarget.userInput,
+            userName: userName,
+            charName: charName,
+          );
 
     final now = DateTime.now().millisecondsSinceEpoch;
+    final id = 'msg_$now';
+    final saved = await _persistAttachments(id, attachments);
+
     chat.messages.add(ChatMessage(
-      id: 'msg_$now',
+      id: id,
       role: MessageRole.user,
       content: processed,
       name: userName,
       sendDate: now,
+      extra: saved.items.isEmpty ? null : <String, dynamic>{'attachments': saved.items},
     ));
     chat.touch();
     await appState.saveChat(chat);
@@ -121,6 +239,150 @@ class ChatRuntime extends ChangeNotifier {
     if (triggerGeneration) {
       await generate();
     }
+
+    // 有图片没存下来（Web 上 localStorage 满了就会这样）必须说出来：
+    // 否则用户看到图在输入栏里、发出去却「什么都没带上」，会以为是自己点错了。
+    if (saved.failed > 0) {
+      _failText(
+        '有 ${saved.failed} 个附件没能保存（可能是存储空间不够），这条消息没带上它们',
+        code: '附件',
+      );
+    }
+  }
+
+  /// 把待发送的附件落盘，返回要存进 `extra` 的 JSON 列表。
+  ///
+  /// 图片必须落盘：生成时要把字节读出来塞进提示词，而聊天记录里
+  /// 存一坨 base64 会让整个 JSON 膨胀几十倍。
+  Future<({List<Map<String, dynamic>> items, int failed})> _persistAttachments(
+    String messageId,
+    List<AttachmentDraft> drafts,
+  ) async {
+    if (drafts.isEmpty) {
+      return (items: const <Map<String, dynamic>>[], failed: 0);
+    }
+    final store = appState.paths.store;
+    final out = <Map<String, dynamic>>[];
+    var failed = 0;
+
+    for (var i = 0; i < drafts.length; i++) {
+      final draft = drafts[i];
+      if (draft.isImage) {
+        final bytes = draft.bytes;
+        if (bytes == null || bytes.isEmpty) {
+          failed++;
+          continue;
+        }
+        final ext = _extensionFor(draft.mimeType, draft.name);
+        final path = appState.paths.attachmentPath('${messageId}_$i', ext);
+        try {
+          await store.writeBytes(path, bytes);
+        } catch (e) {
+          AppLog.instance.warn('附件', '图片保存失败：$e');
+          failed++;
+          continue;
+        }
+        out.add(ChatAttachment(
+          kind: draft.kind,
+          name: draft.name.isEmpty ? '图片' : draft.name,
+          path: path,
+          mimeType: draft.mimeType.isEmpty ? 'image/$ext' : draft.mimeType,
+          size: bytes.length,
+        ).toJson());
+      } else {
+        if (draft.text.trim().isEmpty) continue;
+        out.add(ChatAttachment(
+          kind: draft.kind,
+          name: draft.name,
+          mimeType: draft.mimeType,
+          size: draft.size,
+          text: draft.text,
+        ).toJson());
+      }
+    }
+    return (items: out, failed: failed);
+  }
+
+  static String _extensionFor(String mimeType, String name) {
+    final mime = mimeType.toLowerCase();
+    if (mime.contains('jpeg') || mime.contains('jpg')) return 'jpg';
+    if (mime.contains('webp')) return 'webp';
+    if (mime.contains('gif')) return 'gif';
+    if (mime.contains('png')) return 'png';
+    final dot = name.lastIndexOf('.');
+    if (dot > 0 && dot < name.length - 1) {
+      final ext = name.substring(dot + 1).toLowerCase();
+      if (ext.length <= 5 && RegExp(r'^[a-z0-9]+$').hasMatch(ext)) return ext;
+    }
+    return 'png';
+  }
+
+  /// 收集要交给视觉模型的图片。
+  ///
+  /// 只取最近 [maxImages] 张：一张图按 800 token 估，发太多会直接把
+  /// 上下文挤爆，而且模型也记不住第五张图长什么样。
+  /// 读取失败（文件被删）就跳过，不阻断这次生成。
+  Future<Map<String, List<PromptImage>>> _collectVisionImages({
+    int maxImages = 4,
+  }) async {
+    final result = <String, List<PromptImage>>{};
+    if (maxImages <= 0) return result;
+    final store = appState.paths.store;
+    var used = 0;
+
+    for (var i = chat.messages.length - 1; i >= 0 && used < maxImages; i--) {
+      final m = chat.messages[i];
+      if (m.hidden || m.isSystem || m.isAssistant) continue;
+      final attachments = ChatAttachment.listFrom(m.extra['attachments']);
+      if (attachments.isEmpty) continue;
+      final images = <PromptImage>[];
+      for (final a in attachments) {
+        if (!a.isImage || a.kind != AttachmentKind.image) continue;
+        if (a.path.isEmpty) continue;
+        if (used >= maxImages) break;
+        try {
+          final bytes = await store.readBytes(a.path);
+          if (bytes == null || bytes.isEmpty) continue;
+          final image = PromptImage.fromBytes(bytes, mimeType: a.mimeType);
+          if (image == null) continue;
+          images.add(image);
+          used++;
+        } catch (e) {
+          AppLog.instance.warn('附件', '读取图片失败：$e');
+        }
+      }
+      if (images.isNotEmpty) result[m.id] = images;
+    }
+    return result;
+  }
+
+  /// 发一张表情包。
+  ///
+  /// 表情是「用户替角色发」的，所以挂在 user 角色上，但用 sticker 类型，
+  /// 不参与视觉输入（表情是给人看的，不需要模型去识别）。
+  Future<void> sendSticker(String path, {String caption = ''}) async {
+    if (path.trim().isEmpty) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    chat.messages.add(ChatMessage(
+      id: 'msg_$now',
+      role: MessageRole.user,
+      content: caption.trim(),
+      name: userName,
+      sendDate: now,
+      extra: <String, dynamic>{
+        'attachments': <Map<String, dynamic>>[
+          ChatAttachment(
+            kind: AttachmentKind.sticker,
+            name: '表情',
+            path: path,
+            mimeType: 'image/png',
+          ).toJson(),
+        ],
+      },
+    ));
+    chat.touch();
+    await appState.saveChat(chat);
+    notifyListeners();
   }
 
   /// 生成一条回复。
@@ -136,13 +398,13 @@ class ChatRuntime extends ChangeNotifier {
     if (isGenerating) return;
     final startedAt = DateTime.now().millisecondsSinceEpoch;
     isGenerating = true;
-    error = null;
+    _clearError();
     streamingText = '';
     notifyListeners();
 
     final connection = appState.activeConnection;
     if (connection == null) {
-      error = '尚未配置 API 连接，请先在设置中添加。';
+      _failText('还没配置 API 连接，先去 设置 → API 连接 填一个', code: '未配置');
       isGenerating = false;
       notifyListeners();
       return;
@@ -173,7 +435,7 @@ class ChatRuntime extends ChangeNotifier {
         notifyListeners();
       }
     } catch (e) {
-      error = e.toString();
+      _fail(e, connection: connection);
     } finally {
       isGenerating = false;
       streamingText = null;
@@ -200,6 +462,10 @@ class ChatRuntime extends ChangeNotifier {
       // 群聊：计算下一位发言者并注入提示
       final groupNudge = _buildGroupNudge(continueMode: continueMode);
 
+      // 图片要在 build 之前读成字节：builder 是同步的，而且只有它知道
+      // 哪条消息最终被保留在上下文里（按 token 预算从新往旧裁剪）。
+      final vision = await _collectVisionImages();
+
       final built = builder.build(
         character: character,
         preset: preset,
@@ -212,6 +478,12 @@ class ChatRuntime extends ChangeNotifier {
         modelName: connection.model,
         runtimeState: worldRuntime,
         continueMode: continueMode,
+        visionImages: vision,
+        modeInstruction: chatModeInstructionFor(
+          isChat: chat.isChatMode,
+          continueMode: continueMode,
+          hasTools: _canUseTools,
+        ),
         assistantPrefill: impersonate
             ? null
             : (groupNudge.isNotEmpty ? groupNudge : preset.assistantPrefill),
@@ -236,7 +508,7 @@ class ChatRuntime extends ChangeNotifier {
         messages: intercepted.messages,
         connection: connection,
         samplers: preset.samplers,
-        maxTokens: connection.maxResponseTokens,
+        maxTokens: _responseBudget(connection),
         stopStrings: _buildStopStrings(preset, connection, impersonate),
         stream: connection.streaming && appState.settings.streaming,
         prefixText: continueMode ? _lastAssistantContent() : '',
@@ -248,13 +520,15 @@ class ChatRuntime extends ChangeNotifier {
       _subscription = _client.stream(request).listen(
         (chunk) {
           if (chunk.error != null) {
-            error = chunk.error;
+            _failText(chunk.error!, stage: 'api');
             completer.completeIfNot();
             return;
           }
           if (chunk.text.isNotEmpty) {
             buffer.write(chunk.text);
-            streamingText = buffer.toString();
+            // 剥掉工具块再交给界面：未闭合的块也要切，否则中间那段 JSON
+            // 会在气泡里闪一下（见 streamingText 的注释）。
+            streamingText = stripToolBlocksForDisplay(buffer.toString());
             notifyListeners();
           }
           if (chunk.usage != null) {
@@ -265,7 +539,7 @@ class ChatRuntime extends ChangeNotifier {
           }
         },
         onError: (Object e) {
-          error = e.toString();
+          _fail(e, stage: 'api', connection: connection);
           completer.completeIfNot();
         },
         onDone: () {
@@ -304,7 +578,7 @@ class ChatRuntime extends ChangeNotifier {
       }
       return false;
     } catch (e) {
-      error = e.toString();
+      _fail(e, stage: 'api', connection: connection);
       return false;
     } finally {
       await _subscription?.cancel();
@@ -421,13 +695,13 @@ class ChatRuntime extends ChangeNotifier {
       return;
     }
     isGenerating = true;
-    error = null;
+    _clearError();
     streamingText = '';
     notifyListeners();
 
     final connection = appState.activeConnection;
     if (connection == null) {
-      error = '尚未配置 API 连接。';
+      _failText('还没配置 API 连接，先去 设置 → API 连接 填一个', code: '未配置');
       isGenerating = false;
       streamingText = null;
       notifyListeners();
@@ -439,6 +713,7 @@ class ChatRuntime extends ChangeNotifier {
       // 历史中排除最后一条助手消息，以便生成新的候选
       final history = chat.messages.sublist(0, chat.messages.length - 1);
       final builder = PromptBuilder(macroEngine: _macro);
+      final vision = await _collectVisionImages();
       final built = builder.build(
         character: character,
         preset: preset,
@@ -451,6 +726,11 @@ class ChatRuntime extends ChangeNotifier {
         maxContextTokens: connection.maxContextTokens,
         modelName: connection.model,
         runtimeState: worldRuntime,
+        visionImages: vision,
+        modeInstruction: chatModeInstructionFor(
+          isChat: chat.isChatMode,
+          hasTools: _canUseTools,
+        ),
       );
 
       final intercepted = await _applyPromptHandlers(built);
@@ -459,7 +739,7 @@ class ChatRuntime extends ChangeNotifier {
         messages: intercepted.messages,
         connection: connection,
         samplers: preset.samplers,
-        maxTokens: connection.maxResponseTokens,
+        maxTokens: _responseBudget(connection),
         stopStrings: _buildStopStrings(preset, connection, false),
         stream: connection.streaming && appState.settings.streaming,
       );
@@ -469,19 +749,19 @@ class ChatRuntime extends ChangeNotifier {
       _subscription = _client.stream(request).listen(
         (chunk) {
           if (chunk.error != null) {
-            error = chunk.error;
+            _failText(chunk.error!, stage: 'api');
             completer.completeIfNot();
             return;
           }
           if (chunk.text.isNotEmpty) {
             buffer.write(chunk.text);
-            streamingText = buffer.toString();
+            streamingText = stripToolBlocksForDisplay(buffer.toString());
             notifyListeners();
           }
           if (chunk.done) completer.completeIfNot();
         },
         onError: (Object e) {
-          error = e.toString();
+          _fail(e, stage: 'api', connection: connection);
           completer.completeIfNot();
         },
         onDone: () => completer.completeIfNot(),
@@ -501,7 +781,7 @@ class ChatRuntime extends ChangeNotifier {
         await appState.saveChat(chat);
       }
     } catch (e) {
-      error = e.toString();
+      _fail(e, stage: 'api', connection: connection);
     } finally {
       isGenerating = false;
       streamingText = null;
@@ -782,17 +1062,10 @@ class ChatRuntime extends ChangeNotifier {
     final block = manager.buildToolInstructions();
     if (block.trim().isEmpty) return built;
 
-    final messages = List<BuiltPromptMessage>.from(built.messages);
-    var index = messages.indexWhere((m) => m.role != 'system');
-    if (index < 0) index = messages.length;
-    messages.insert(
-      index,
-      BuiltPromptMessage(
-        role: 'system',
-        content: block,
-        source: '可用工具',
-        isSystemPrompt: false,
-      ),
+    final messages = injectToolMessages(
+      messages: built.messages,
+      block: block,
+      reminder: manager.buildToolReminder(),
     );
     return BuiltPrompt(
       messages: messages,
@@ -874,7 +1147,7 @@ class ChatRuntime extends ChangeNotifier {
         estimatedTokens: connection.maxResponseTokens,
       );
       if (!decision.allowed) {
-        error = _quotaMessage(decision);
+        _failText(_quotaMessage(decision), code: '额度');
         quotaWarning = null;
         return false;
       }
@@ -1120,6 +1393,113 @@ class ChatRuntime extends ChangeNotifier {
     chat.metadata['worldRuntime'] = worldRuntime.map((k, v) => MapEntry(k, v.toJson()));
     chat.metadata['variables'] = chatVariables;
     await appState.saveChat(chat);
+  }
+
+  // ---------- 上下文压缩 ----------
+
+  /// 压缩器（懒建，复用本运行时的 LlmClient）。
+  late final ContextCompressor _compressor = ContextCompressor(client: _client);
+
+  /// 是否正在压缩（界面据此禁用按钮、显示转圈）。
+  bool isCompressing = false;
+
+  /// 最近一次压缩的结果提示（成功/失败都放这里，供界面弹一条）。
+  String? compressionNotice;
+
+  /// 最近一次压缩是否成功。
+  bool compressionOk = false;
+
+  /// 当前上下文里有多少条消息处于「已被压缩」状态。
+  int get compressedMessageCount =>
+      chat.messages.where((m) => m.extra['compressedInto'] != null).length;
+
+  /// 最近一条摘要消息（撤销时用），没有就 null。
+  ChatMessage? get latestSummaryMessage {
+    for (var i = chat.messages.length - 1; i >= 0; i--) {
+      if (chat.messages[i].extra['kind'] == 'summary') return chat.messages[i];
+    }
+    return null;
+  }
+
+  /// 手动压缩上下文：把较早的消息折叠成一段摘要。
+  ///
+  /// 有连接才跑得动（要调模型），没连接就直接给一句话，别让用户对着
+  /// 一个永远转圈的对话框等。
+  Future<CompressResult> compressContext({
+    int keepRecent = ContextCompressor.defaultKeepRecent,
+  }) async {
+    if (isCompressing || isGenerating) {
+      return CompressResult.failure('正在生成回复，等这次结束再压缩');
+    }
+    final connection = appState.activeConnection;
+    if (connection == null) {
+      compressionOk = false;
+      compressionNotice = '还没配置 API 连接，压缩需要模型来总结';
+      notifyListeners();
+      return CompressResult.failure(compressionNotice!);
+    }
+
+    isCompressing = true;
+    compressionNotice = null;
+    notifyListeners();
+
+    try {
+      final result = await _compressor.compress(
+        chat: chat,
+        connection: connection,
+        keepRecent: keepRecent,
+        userName: userName,
+        charName: charName,
+        maxContextTokens: connection.maxContextTokens,
+      );
+      compressionOk = result.ok;
+      if (result.ok) {
+        await appState.saveChat(chat);
+        compressionNotice = '已把 ${result.compressedCount} 条消息压成摘要，'
+            '省下约 ${result.savedTokens} token';
+      } else {
+        compressionNotice = result.error;
+      }
+      return result;
+    } catch (e) {
+      final info = AppLog.instance.logError('compress', e);
+      compressionOk = false;
+      compressionNotice = info.message;
+      return CompressResult.failure(info.message);
+    } finally {
+      isCompressing = false;
+      notifyListeners();
+    }
+  }
+
+  /// 撤销一次压缩（默认撤销最近一次）。
+  ///
+  /// 返回恢复的消息条数；0 表示没有可撤销的压缩。
+  Future<int> undoCompression([String? summaryMessageId]) async {
+    final id = summaryMessageId ?? latestSummaryMessage?.id;
+    if (id == null) {
+      compressionOk = false;
+      compressionNotice = '没有可以撤销的压缩';
+      notifyListeners();
+      return 0;
+    }
+    final restored = _compressor.undo(chat, id);
+    if (restored > 0) {
+      await appState.saveChat(chat);
+      compressionOk = true;
+      compressionNotice = '已撤销压缩，恢复 $restored 条消息';
+    } else {
+      compressionOk = false;
+      compressionNotice = '没找到对应的压缩记录';
+    }
+    notifyListeners();
+    return restored;
+  }
+
+  /// 清掉压缩提示（界面读完就调）。
+  void clearCompressionNotice() {
+    compressionNotice = null;
+    notifyListeners();
   }
 
   /// 估算当前上下文的 token 数。

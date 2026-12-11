@@ -5,9 +5,11 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:soulforge/core/models/character.dart';
 import 'package:soulforge/core/models/chat.dart';
+import 'package:soulforge/core/models/settings.dart';
 import 'package:soulforge/state/app_state.dart';
 import 'package:soulforge/ui/home_shell.dart';
 import 'package:soulforge/ui/screens/chat_screen.dart';
+import 'package:soulforge/ui/screens/connections_screen.dart';
 
 import 'helpers/repo_factory.dart';
 import 'helpers/widget_harness.dart';
@@ -114,6 +116,19 @@ void main() {
     await shot(tester, 'chat', ChatScreen(appState: appState, chat: chat));
   }, skip: !_shotsEnabled);
 
+  testWidgets('截图：斜杠命令补全', (tester) async {
+    useScreenSize(tester, phone);
+    await tester.pumpWidget(wrapApp(ChatScreen(appState: appState, chat: chat)));
+    await tester.pump(const Duration(milliseconds: 400));
+    // 敲一个斜杠就够：菜单此时列出全部命令，正好看最长的排布
+    await tester.enterText(find.byType(TextField), '/');
+    await tester.pump();
+    await expectLater(
+      find.byType(MaterialApp),
+      matchesGoldenFile('goldens/slash_menu.png'),
+    );
+  }, skip: !_shotsEnabled);
+
   testWidgets('截图：设置页', (tester) async {
     useScreenSize(tester, phone);
     await tester.pumpWidget(wrapApp(HomeShell(appState: appState)));
@@ -123,6 +138,60 @@ void main() {
     await expectLater(
       find.byType(MaterialApp),
       matchesGoldenFile('goldens/settings.png'),
+    );
+  }, skip: !_shotsEnabled);
+
+  testWidgets('截图：设置页底部（出品信息）', (tester) async {
+    useScreenSize(tester, phone);
+    await tester.pumpWidget(wrapApp(HomeShell(appState: appState)));
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.tap(find.text('设置').last);
+    await tester.pump(const Duration(milliseconds: 400));
+    // 滚到底看页脚：「MidSanCode 出品」与关于入口
+    await tester.drag(find.byType(ListView).first, const Offset(0, -3000));
+    await tester.pump(const Duration(milliseconds: 400));
+    await expectLater(
+      find.byType(MaterialApp),
+      matchesGoldenFile('goldens/settings_footer.png'),
+    );
+  }, skip: !_shotsEnabled);
+
+  testWidgets('截图：关于页', (tester) async {
+    useScreenSize(tester, phone);
+    await tester.pumpWidget(wrapApp(HomeShell(appState: appState)));
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.tap(find.text('设置').last);
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.drag(find.byType(ListView).first, const Offset(0, -3000));
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.tap(find.text('关于'));
+    await tester.pump(const Duration(milliseconds: 400));
+    await expectLater(
+      find.byType(MaterialApp),
+      matchesGoldenFile('goldens/about.png'),
+    );
+  }, skip: !_shotsEnabled);
+
+  testWidgets('截图：连接编辑页（高级设置展开）', (tester) async {
+    useScreenSize(tester, phone);
+    final profile = ConnectionProfile(
+      id: 'conn_shot',
+      name: '本地 Clash',
+      backend: ApiBackend.openai,
+      baseUrl: 'https://api.deepseek.com/v1',
+      model: 'deepseek-chat',
+      apiKey: 'sk-test',
+      httpProxy: '127.0.0.1:7890',
+      skipSslVerify: true,
+      extraHeaders: <String, String>{'X-Title': 'SoulForge'},
+    );
+    await tester.pumpWidget(
+      wrapApp(ConnectionEditScreen(appState: appState, profile: profile)),
+    );
+    await tester.pump(const Duration(milliseconds: 400));
+    await expectLater(
+      find.byType(MaterialApp),
+      matchesGoldenFile('goldens/connections_edit.png'),
     );
   }, skip: !_shotsEnabled);
 

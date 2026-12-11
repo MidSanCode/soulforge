@@ -55,9 +55,20 @@ class CharacterRepository {
   }
 
   /// 保存角色（同时写 PNG 与 JSON）。
+  ///
+  /// [avatarBytes] 必须是 PNG：角色卡要把卡片 JSON 写进 PNG 的 tEXt 块，
+  /// 拿 jpg/webp 来编码会直接抛异常。界面层应该先走
+  /// `ensurePngAvatar()` 转一道；这里再挡一次，是为了让错误消息看得懂，
+  /// 而不是在 `PngCardCodec.encode` 里冒出一句底层报错。
   Future<CharacterCard> save(CharacterCard card, {Uint8List? avatarBytes}) async {
     final id = card.id;
     var pngBytes = avatarBytes;
+
+    if (pngBytes != null && !PngCardCodec.isPng(pngBytes)) {
+      throw ArgumentError(
+        '头像必须是 PNG 图片（收到 ${pngBytes.length} 字节的非 PNG 数据）',
+      );
+    }
 
     if (pngBytes == null) {
       // 尝试复用已有头像

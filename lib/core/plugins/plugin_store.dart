@@ -13,29 +13,78 @@ import 'plugin_manifest.dart';
 /// plugins/<pluginId>/...           其余脚本与资源
 /// plugins/<pluginId>/data/         插件私有存储（storage 权限）
 /// ```
+/// 一个装不上 / 读不出来的插件目录。
+///
+/// 为什么要把这个报出来：以前 `loadAll` 遇到坏清单只是 `continue`，
+/// 磁盘上有 3 个插件、界面上只有 2 个，而且没有任何解释——用户只会
+/// 觉得「数目显示不对」。现在把这些目录连同原因一起交给界面。
+class PluginDirProblem {
+  const PluginDirProblem({required this.dir, required this.reason});
+
+  /// 目录名（`plugins/<dir>`）。
+  final String dir;
+
+  /// 给人看的原因。
+  final String reason;
+}
+
+/// 扫描结果：能用的插件 + 读不出来的目录。
+class PluginScanResult {
+  const PluginScanResult({required this.plugins, required this.problems});
+
+  final List<PluginManifest> plugins;
+  final List<PluginDirProblem> problems;
+}
+
 class PluginStore {
   PluginStore(this.paths);
 
   final AppPaths paths;
 
-  /// 加载全部已安装插件。
-  Future<List<PluginManifest>> loadAll() async {
+  /// 加载全部已安装插件（只要插件，丢掉问题目录）。
+  Future<List<PluginManifest>> loadAll() async => (await scan()).plugins;
+
+  /// 扫描插件目录，顺便把「读不出来」的目录收集出来。
+  ///
+  /// 三种异常都会被记成问题目录而不是静默跳过：
+  /// - 目录里没有 `plugin.json`（装到一半被打断 / 用户手动塞了目录）
+  /// - `plugin.json` 不是合法 JSON
+  /// - 两个目录声明了同一个 id（旧版本用时间戳后缀装过两次，
+  ///   会显示成两张一模一样的卡片，数目自然对不上）
+  Future<PluginScanResult> scan() async {
     final dirs = await JsonStore.listDirs(paths.pluginsDir);
-    final result = <PluginManifest>[];
-    for (final id in dirs) {
-      final manifestPath = AppPaths.joinPath(paths.pluginDirFor(id), 'plugin.json');
+    final plugins = <PluginManifest>[];
+    final problems = <PluginDirProblem>[];
+    final seenIds = <String>{};
+
+    for (final dir in dirs) {
+      final manifestPath = AppPaths.joinPath(paths.pluginDirFor(dir), 'plugin.json');
       final json = await JsonStore.readMap(manifestPath);
-      if (json == null) continue;
-      try {
-        final manifest = PluginManifest.fromJson(json);
-        if (manifest.id.isEmpty) manifest.id = id;
-        result.add(manifest);
-      } catch (_) {
-        // 清单损坏的插件跳过
+      if (json == null) {
+        problems.add(PluginDirProblem(dir: dir, reason: '目录里没有可读的 plugin.json'));
+        continue;
       }
+      PluginManifest manifest;
+      try {
+        manifest = PluginManifest.fromJson(json);
+      } catch (e) {
+        problems.add(PluginDirProblem(dir: dir, reason: '清单解析失败：$e'));
+        continue;
+      }
+      if (manifest.id.isEmpty) manifest.id = dir;
+
+      if (!seenIds.add(manifest.id)) {
+        problems.add(PluginDirProblem(
+          dir: dir,
+          reason: '和已加载的插件重复（同一个 id：${manifest.id}）',
+        ));
+        continue;
+      }
+      plugins.add(manifest);
     }
-    result.sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
-    return result;
+
+    plugins.sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+    return PluginScanResult(plugins: plugins, problems: problems);
   }
 
   /// 保存清单。

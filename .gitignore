@@ -43,3 +43,7 @@ app.*.map.json
 /android/app/debug
 /android/app/profile
 /android/app/release
+
+# 本地临时调试目录（含 QuickJS 原生 dll 副本、一次性探针脚本）
+# 这些不是项目资产，不该进仓库
+/.tmp_quickjs/

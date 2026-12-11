@@ -146,6 +146,7 @@ class _ChatTile extends StatelessWidget {
                 loader: () => appState.characters.readAvatar(chat.characterId),
                 name: chat.characterName,
                 size: 46,
+                revision: appState.avatarRevisionOf(chat.characterId),
               ),
               const SizedBox(width: 12),
               Expanded(
@@ -233,6 +234,7 @@ Future<CharacterCard?> pickCharacter(
                       loader: () => appState.characters.readAvatar(card.id),
                       name: card.name,
                       size: 38,
+                      revision: appState.avatarRevisionOf(card.id),
                     ),
                     title: Text(card.name),
                     subtitle: Text(

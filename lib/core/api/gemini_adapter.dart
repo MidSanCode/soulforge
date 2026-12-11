@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 
 import '../models/settings.dart';
+import '../prompt/prompt_builder.dart';
 import 'backend_adapter.dart';
 
 /// Google Gemini（Generative Language API）适配器。
@@ -13,7 +14,10 @@ class GeminiAdapter extends BackendAdapter {
   Uri endpoint(ConnectionProfile c, {required String model, required bool stream}) {
     final base = c.effectiveBaseUrl;
     final action = stream ? 'streamGenerateContent' : 'generateContent';
-    return Uri.parse('$base/models/$model:$action?key=${Uri.encodeQueryComponent(c.apiKey.trim())}&alt=sse');
+    return resolveUrl(
+      c,
+      Uri.parse('$base/models/$model:$action?key=${Uri.encodeQueryComponent(c.apiKey.trim())}&alt=sse'),
+    );
   }
 
   Map<String, dynamic> buildBody(GenerationRequest r) {
@@ -26,16 +30,11 @@ class GeminiAdapter extends BackendAdapter {
         continue;
       }
       final role = m.role == 'assistant' ? 'model' : 'user';
+      final parts = _partsOf(m);
       if (contents.isNotEmpty && contents.last['role'] == role) {
-        final parts = contents.last['parts'] as List;
-        parts.add(<String, dynamic>{'text': m.content});
+        (contents.last['parts'] as List).addAll(parts);
       } else {
-        contents.add(<String, dynamic>{
-          'role': role,
-          'parts': <Map<String, dynamic>>[
-            <String, dynamic>{'text': m.content},
-          ],
-        });
+        contents.add(<String, dynamic>{'role': role, 'parts': parts});
       }
     }
 
@@ -81,6 +80,25 @@ class GeminiAdapter extends BackendAdapter {
     body.addAll(r.connection.extraBody);
     body.addAll(r.extraBody);
     return body;
+  }
+
+  /// 一条消息拆成 Gemini 的 `parts`（图片在前、文本在后）。
+  ///
+  /// Gemini 的图片走 `inline_data`，base64 不能带 `data:` 前缀。
+  List<Map<String, dynamic>> _partsOf(BuiltPromptMessage m) {
+    final parts = <Map<String, dynamic>>[
+      for (final img in m.images)
+        <String, dynamic>{
+          'inline_data': <String, dynamic>{
+            'mime_type': img.mimeType,
+            'data': img.base64Data,
+          },
+        },
+      if (m.content.trim().isNotEmpty)
+        <String, dynamic>{'text': m.content},
+    ];
+    if (parts.isEmpty) parts.add(<String, dynamic>{'text': ''});
+    return parts;
   }
 
   @override
@@ -194,7 +212,10 @@ class GeminiAdapter extends BackendAdapter {
   Future<List<String>> listModels(ConnectionProfile connection, http.Client client) async {
     try {
       final base = connection.effectiveBaseUrl;
-      final uri = Uri.parse('$base/models?key=${Uri.encodeQueryComponent(connection.apiKey.trim())}');
+      final uri = resolveUrl(
+        connection,
+        Uri.parse('$base/models?key=${Uri.encodeQueryComponent(connection.apiKey.trim())}'),
+      );
       final response = await client.get(uri).timeout(const Duration(seconds: 20));
       if (response.statusCode != 200) return <String>[];
       final json = jsonDecode(utf8.decode(response.bodyBytes, allowMalformed: true));

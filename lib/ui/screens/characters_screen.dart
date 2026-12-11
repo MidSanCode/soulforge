@@ -158,6 +158,7 @@ class _CharactersScreenState extends State<CharactersScreen> {
                       return CharacterTile(
                         card: card,
                         avatarLoader: () => app.characters.readAvatar(card.id),
+                        avatarRevision: app.avatarRevisionOf(card.id),
                         onTap: () => _openCharacter(card),
                         onEdit: () => _editCharacter(card),
                         onChat: () => _startChat(card),
@@ -187,6 +188,7 @@ class _CharactersScreenState extends State<CharactersScreen> {
       builder: (ctx) => CharacterDetailDialog(
         card: card,
         avatarLoader: () => app.characters.readAvatar(card.id),
+        avatarRevision: app.avatarRevisionOf(card.id),
         chatCount: app.chatsFor(card.id).length,
       ),
     );
@@ -645,6 +647,7 @@ class CharacterTile extends StatelessWidget {
     super.key,
     required this.card,
     required this.avatarLoader,
+    required this.avatarRevision,
     required this.onTap,
     required this.onEdit,
     required this.onChat,
@@ -654,6 +657,9 @@ class CharacterTile extends StatelessWidget {
 
   final CharacterCard card;
   final Future<Uint8List?> Function() avatarLoader;
+
+  /// 头像版本号：变了才重新读文件（见 `AppState.avatarRevisionOf`）。
+  final Object? avatarRevision;
   final VoidCallback onTap;
   final VoidCallback onEdit;
   final VoidCallback onChat;
@@ -671,7 +677,12 @@ class CharacterTile extends StatelessWidget {
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
-              CharacterAvatar(loader: avatarLoader, name: card.name, size: 62),
+              CharacterAvatar(
+                loader: avatarLoader,
+                name: card.name,
+                size: 62,
+                revision: avatarRevision,
+              ),
               const SizedBox(width: 12),
               Expanded(
                 child: Column(
@@ -813,11 +824,13 @@ class CharacterDetailDialog extends StatelessWidget {
     super.key,
     required this.card,
     required this.avatarLoader,
+    this.avatarRevision,
     this.chatCount = 0,
   });
 
   final CharacterCard card;
   final Future<Uint8List?> Function() avatarLoader;
+  final Object? avatarRevision;
   final int chatCount;
 
   @override
@@ -832,7 +845,12 @@ class CharacterDetailDialog extends StatelessWidget {
               padding: const EdgeInsets.all(20),
               child: Row(
                 children: <Widget>[
-                  CharacterAvatar(loader: avatarLoader, name: card.name, size: 76),
+                  CharacterAvatar(
+                    loader: avatarLoader,
+                    name: card.name,
+                    size: 76,
+                    revision: avatarRevision,
+                  ),
                   const SizedBox(width: 16),
                   Expanded(
                     child: Column(

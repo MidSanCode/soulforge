@@ -105,4 +105,34 @@ abstract class BackendAdapter {
     headers.addAll(c.extraHeaders);
     return headers;
   }
+
+  /// 按连接的代理设置把「真实接口地址」包一层。
+  ///
+  /// 网页版直连大部分厂商 API 会被浏览器的 CORS 拦掉（响应里没有
+  /// `Access-Control-Allow-Origin`，请求根本没到服务端），所以需要用户
+  /// 自己填一个能转发的代理。两种写法：
+  ///
+  /// - 带占位符：`https://cors.example.com/?url={url}`，`{url}` 会被替换成
+  ///   **URL 编码后**的完整地址（allorigins / corsproxy.io 这类查询式代理）
+  /// - 纯前缀：`https://cors.example.com/`，直接拼在完整地址前面
+  ///   （`https://cors.example.com/https://api.openai.com/v1/...`）
+  ///
+  /// 留空就是直连。桌面端一般留空即可——那里没有 CORS 限制。
+  Uri resolveUrl(ConnectionProfile c, Uri direct) =>
+      applyProxy(c.proxyUrl, direct);
+
+  /// [resolveUrl] 的纯函数版本，方便单测。
+  static Uri applyProxy(String proxyUrl, Uri direct) {
+    final proxy = proxyUrl.trim();
+    if (proxy.isEmpty) return direct;
+
+    if (proxy.contains('{url}')) {
+      return Uri.parse(proxy.replaceAll('{url}', Uri.encodeComponent(direct.toString())));
+    }
+    if (proxy.endsWith('{raw}')) {
+      return Uri.parse(proxy.replaceAll('{raw}', direct.toString()));
+    }
+    final base = proxy.endsWith('/') ? proxy.substring(0, proxy.length - 1) : proxy;
+    return Uri.parse('$base/$direct');
+  }
 }

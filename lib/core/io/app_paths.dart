@@ -75,6 +75,8 @@ class AppPaths {
     'backups',
     'images',
     'images/generated',
+    'images/stickers',
+    'attachments',
   ];
 
   Future<void> _ensureStructure() async {
@@ -111,6 +113,12 @@ class AppPaths {
   String get backupsDir => dir('backups');
   String get imagesDir => dir('images');
   String get generatedImagesDir => joinPath(imagesDir, 'generated');
+
+  /// 生成的表情包。
+  String get stickersDir => joinPath(imagesDir, 'stickers');
+
+  /// 聊天里发的图片 / 文件（原样存一份，聊天记录只存路径）。
+  String get attachmentsDir => dir('attachments');
 
   String get settingsFile => joinPath(rootPath, 'settings.json');
   String get groupsFile => joinPath(rootPath, 'groups.json');
@@ -149,6 +157,14 @@ class AppPaths {
   /// 生成的图片路径（`images/generated/<id>.<ext>`）。
   String generatedImagePath(String id, String extension) =>
       joinPath(generatedImagesDir, '${_sanitize(id)}.${_sanitize(extension)}');
+
+  /// 表情包路径（`images/stickers/<id>.<ext>`）。
+  String stickerPath(String id, String extension) =>
+      joinPath(stickersDir, '${_sanitize(id)}.${_sanitize(extension)}');
+
+  /// 聊天附件路径（`attachments/<id>.<ext>`）。
+  String attachmentPath(String id, String extension) =>
+      joinPath(attachmentsDir, '${_sanitize(id)}.${_sanitize(extension)}');
 
   static String _sanitize(String value) {
     final cleaned = value.replaceAll(RegExp(r'[<>:"/\\|?*\x00-\x1F]'), '_');

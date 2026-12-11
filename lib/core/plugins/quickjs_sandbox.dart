@@ -8,4 +8,13 @@ library;
 
 export 'quickjs_sandbox_io.dart'
     if (dart.library.js_interop) 'quickjs_sandbox_web.dart'
-    show QuickJsSandbox, QuickJsRuntimeHandle, ScriptResult, PendingHostCall;
+    show
+        QuickJsSandbox,
+        QuickJsRuntimeHandle,
+        ScriptResult,
+        PendingHostCall,
+        CallUnwrap,
+        unwrapCallResult;
+
+// 日志类型与平台无关，统一从这里导出，上层只 import 这一个文件。
+export 'plugin_log.dart';

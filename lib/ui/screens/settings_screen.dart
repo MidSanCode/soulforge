@@ -2,7 +2,9 @@ import 'dart:convert';
 
 import 'package:easy_localization/easy_localization.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
+import '../../core/app_info.dart';
 import '../../core/i18n/app_locale.dart';
 
 import '../../core/media/imagegen/image_gen_service.dart';
@@ -45,6 +47,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   @override
   Widget build(BuildContext context) {
+    // 跟着 AppState 重建：插件 / 扩展 / 连接可能是在别的页面装或删的，
+    // 不监听的话回到这一页数字还是打开时的旧值（「已安装数目不对」）。
+    return ListenableBuilder(
+      listenable: app,
+      builder: (context, _) => _buildScaffold(context),
+    );
+  }
+
+  Widget _buildScaffold(BuildContext context) {
     final connection = app.activeConnection;
 
     return Scaffold(
@@ -136,7 +147,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
             onTap: () => _push(RegexScreen(appState: app)),
           ),
           _NavTile(
-            icon: Icons.extension_outlined,
+            // 别用拼图图标：插件管理也用拼图，两行挨着会让人以为
+            // 「扩展 0 个已安装」就是插件的数目
+            icon: Icons.widgets_outlined,
             title: '扩展',
             subtitle: '${app.extensionList.length} 个已安装',
             onTap: () => _showExtensions(),
@@ -238,7 +251,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
           _switchTile(
             '回车发送',
-            '关闭后回车换行，Ctrl+Enter 发送',
+            '开启时回车直接发送，Shift+Enter 换行；关闭后回车换行',
             app.settings.sendOnEnter,
             (v) async {
               app.settings.sendOnEnter = v;
@@ -306,6 +319,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
 
           const SizedBox(height: 24),
+          // 页脚：出品信息 + 关于入口。
+          //
+          // 版本号不再写死：以前这里是 `v1.0.0` 字面量，发版之后永远对不上。
+          // 现在读 AppInfo（CI 用 --dart-define 注入真实版本）。
           Center(
             child: Column(
               children: <Widget>[
@@ -317,8 +334,27 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       letterSpacing: 1,
                     )),
                 const SizedBox(height: 4),
-                Text('v1.0.0 · 兼容 SillyTavern 角色卡与世界书',
-                    style: const TextStyle(fontSize: 10, color: SoulForgeTheme.ash)),
+                Text(
+                  'v${AppInfo.version} · 兼容 SillyTavern 角色卡与世界书',
+                  style: const TextStyle(fontSize: 10, color: SoulForgeTheme.ash),
+                ),
+                const SizedBox(height: 10),
+                TextButton.icon(
+                  onPressed: () => _showAbout(),
+                  icon: const Icon(Icons.info_outline, size: 14),
+                  label: const Text('关于', style: TextStyle(fontSize: 11)),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  '${AppInfo.vendor} 出品',
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    color: SoulForgeTheme.ash.withValues(alpha: 0.9),
+                    letterSpacing: 0.5,
+                  ),
+                ),
+                const SizedBox(height: 20),
               ],
             ),
           ),
@@ -339,10 +375,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   String _pluginSubtitle() {
+    final installed = app.pluginList.length;
+    if (installed == 0) return '还没有安装';
+    // 分开报「已启用」和「运行中」：开关全开却显示「0 个运行中」很容易
+    // 被当成数目错了，其实是运行时没起来（Web 端、缺原生库）。
+    final enabled = app.pluginList.where((p) => p.enabled).length;
     final manager = widget.pluginManager;
-    if (manager == null) return '${app.pluginList.length} 个已安装';
-    final running = manager.plugins.where((p) => manager.runtimeFor(p.id)?.isActive ?? false).length;
-    return '${app.pluginList.length} 个已安装 · $running 个运行中';
+    final running = manager == null
+        ? 0
+        : manager.plugins
+            .where((p) => manager.runtimeFor(p.id)?.isActive ?? false)
+            .length;
+    final parts = <String>['$installed 个已安装', '$enabled 个已启用'];
+    if (running > 0) parts.add('$running 个运行中');
+    return parts.join(' · ');
   }
 
   /// 选择要迭代的角色。
@@ -839,6 +885,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
     if (config.backend == SearchBackend.searxng) {
       return '${config.backend.label} · ${config.searxngBaseUrl}';
     }
+    if (config.backend == SearchBackend.tavily) {
+      // 让用户一眼看出当前是免密钥还是有 key —— 两者的额度完全不同
+      final mode = config.tavilyApiKey.trim().isEmpty ? '免密钥' : '已填 key';
+      return '${config.backend.label} · $mode · 最多 ${config.maxResults} 条';
+    }
     return '${config.backend.label} · 最多 ${config.maxResults} 条';
   }
 
@@ -846,6 +897,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final draft = searchConfigFromSettings(app.settings);
     final searxngCtrl = TextEditingController(text: draft.searxngBaseUrl);
     final limitCtrl = TextEditingController(text: '${draft.maxResults}');
+    final githubCtrl = TextEditingController(text: draft.githubToken);
+    final tavilyCtrl = TextEditingController(text: draft.tavilyApiKey);
+    final tavilyCharsCtrl =
+        TextEditingController(text: '${draft.tavilyMaxContentChars}');
     var testing = false;
     var testResult = '';
 
@@ -862,19 +917,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: <Widget>[
                   const Text(
-                    'AI 工具 web_search 用它查资料。装好「联网搜索」插件并启用后，'
+                    'AI 工具 web_search 用它查网页；github_search 走 GitHub 官方 API，'
+                    '不受这里选的引擎影响。装好「联网搜索」插件并启用后，'
                     '模型会在需要时自己调用。',
                     style: TextStyle(fontSize: 11, height: 1.6, color: SoulForgeTheme.ash),
                   ),
                   const SizedBox(height: 14),
                   LabeledField(
                     label: '后端',
-                    description: 'DuckDuckGo 免密钥但页面结构可能变；'
-                        'SearXNG 需要你自己的实例地址。',
+                    description: draft.backend.requirementHint,
                     child: DropdownButtonFormField<SearchBackend>(
                       isExpanded: true,
                       initialValue: draft.backend,
-                      items: SearchBackend.values
+                      items: SearchBackendLabel.engines
                           .map((b) => DropdownMenuItem<SearchBackend>(
                                 value: b,
                                 child: Text(b.label, style: const TextStyle(fontSize: 13)),
@@ -893,6 +948,26 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       description: '必须是开了 JSON 输出的实例（settings.yml 里 search.formats 含 json）。',
                       child: TextField(controller: searxngCtrl),
                     ),
+                  if (draft.backend == SearchBackend.tavily) ...<Widget>[
+                    LabeledField(
+                      label: 'Tavily Key（可选）',
+                      hint: 'tvly-...（留空用免密钥模式）',
+                      description: '留空也能用，只是有速率限制。'
+                          '填一个免费 key 可以到 1000 次/月（tavily.com 领取，不需要信用卡）。',
+                      child: TextField(controller: tavilyCtrl),
+                    ),
+                    LabeledField(
+                      label: '正文截断长度',
+                      hint: '400',
+                      description: 'Tavily 返回的是完整正文，不是摘要。'
+                          '截断太短会丢掉细节，太长会吃掉上下文 token。'
+                          '400 与其它后端保持一致；需要更多细节可以调到 1500~2000。',
+                      child: TextField(
+                        controller: tavilyCharsCtrl,
+                        keyboardType: TextInputType.number,
+                      ),
+                    ),
+                  ],
                   LabeledField(
                     label: '默认返回条数',
                     hint: '1-10',
@@ -900,6 +975,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       controller: limitCtrl,
                       keyboardType: TextInputType.number,
                     ),
+                  ),
+                  LabeledField(
+                    label: 'GitHub Token（可选）',
+                    hint: 'ghp_... / github_pat_...',
+                    description: 'github_search 走 GitHub 官方 API。不填也能搜仓库和 '
+                        'issue（10 次/分钟）；代码搜索必须填。只读权限就够，'
+                        '别用带写权限的 token。',
+                    child: TextField(controller: githubCtrl),
                   ),
                   const SizedBox(height: 4),
                   Row(
@@ -912,19 +995,22 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                   testing = true;
                                   testResult = '';
                                 });
-                                draft.searxngBaseUrl = searxngCtrl.text.trim();
-                                final service = SearchServiceRegistry.instance.service;
-                                final result = service == null
-                                    ? null
-                                    : await service.search('SoulForge', limit: 3);
+                                // 用**草稿**配置去测，而不是已保存的那份：
+                                // 用户切了后端/填了 key 之后点「测试搜索」，
+                                // 测的必须是他眼前这个选择。以前测的是
+                                // registry 里的旧 service，切了后端也测不出变化。
+                                final probe = SearchService(
+                                  configResolver: () => draft,
+                                );
+                                final result = await probe.search('SoulForge', limit: 3);
+                                probe.dispose();
                                 if (!ctx.mounted) return;
                                 setLocal(() {
                                   testing = false;
-                                  testResult = result == null
-                                      ? '搜索服务未初始化'
-                                      : (result.ok
-                                          ? '成功，返回 ${result.hits.length} 条'
-                                          : '失败：${result.error}');
+                                  testResult = result.ok
+                                      ? '成功（${result.backend.label}），'
+                                          '返回 ${result.hits.length} 条'
+                                      : '失败：${result.error}';
                                 });
                               },
                         icon: const Icon(Icons.wifi_tethering, size: 15),
@@ -955,6 +1041,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
               onPressed: () async {
                 draft.searxngBaseUrl = searxngCtrl.text.trim();
                 draft.maxResults = (int.tryParse(limitCtrl.text.trim()) ?? 5).clamp(1, 10);
+                draft.githubToken = githubCtrl.text.trim();
+                draft.tavilyApiKey = tavilyCtrl.text.trim();
+                draft.tavilyMaxContentChars =
+                    (int.tryParse(tavilyCharsCtrl.text.trim()) ?? 400).clamp(0, 8000);
                 setSearchConfig(app.settings, draft);
                 await app.saveSettings();
                 if (!ctx.mounted) return;
@@ -1457,6 +1547,119 @@ class _SettingsScreenState extends State<SettingsScreen> {
     Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => screen)).then((_) {
       if (mounted) setState(() {});
     });
+  }
+
+  /// 「关于」对话框。
+  ///
+  /// 为什么是对话框而不是独立页面：这里没有任何交互（只有可复制的文本和
+  /// 两个跳转链接），做成页面反而要多一层导航栈，用户看完还得按返回。
+  ///
+  /// 展示项来自 [AppInfo.rows]——单一来源，加字段只改那一处。
+  void _showAbout() {
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Row(
+          children: <Widget>[
+            Icon(Icons.auto_awesome, size: 18, color: SoulForgeTheme.ember),
+            SizedBox(width: 8),
+            Text('关于 SoulForge'),
+          ],
+        ),
+        content: SizedBox(
+          width: dialogWidth(context, 540),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                const Text(
+                  'SillyTavern 兼容的 AI 角色扮演客户端。'
+                  '角色卡、世界书、对话预设都能直接导入，'
+                  '支持多家 API 后端与插件扩展。',
+                  style: TextStyle(fontSize: 11, height: 1.6, color: SoulForgeTheme.ash),
+                ),
+                const SizedBox(height: 14),
+                for (final row in AppInfo.rows) _aboutRow(ctx, row.label, row.value),
+                const SizedBox(height: 10),
+                const Divider(height: 1),
+                const SizedBox(height: 10),
+                Row(
+                  children: <Widget>[
+                    const Text('本软件由 ',
+                        style: TextStyle(fontSize: 11, color: SoulForgeTheme.ash)),
+                    Text(
+                      AppInfo.vendor,
+                      style: const TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        color: SoulForgeTheme.ember,
+                      ),
+                    ),
+                    const Text(' 出品',
+                        style: TextStyle(fontSize: 11, color: SoulForgeTheme.ash)),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+        actions: <Widget>[
+          TextButton.icon(
+            onPressed: () {
+              Clipboard.setData(ClipboardData(
+                text: AppInfo.rows.map((r) => '${r.label}: ${r.value}').join('\n'),
+              ));
+              showSnack(ctx, '已复制版本信息');
+            },
+            icon: const Icon(Icons.copy_all, size: 15),
+            label: const Text('复制信息'),
+          ),
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('关闭')),
+        ],
+      ),
+    );
+  }
+
+  /// 「关于」里的一行：标签 + 可复制的值。
+  ///
+  /// 链接**不做成可点跳转**：那需要引入 `url_launcher`，而它要给六个平台
+  /// 各加一套原生配置，为了一个「关于」页的便利不值当。改成点击复制，
+  /// 用户粘到浏览器即可——桌面端本来也常用这个动作。
+  Widget _aboutRow(BuildContext ctx, String label, String value) {
+    final isUrl = value.startsWith('http');
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 7),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          SizedBox(
+            width: 68,
+            child: Text(
+              label,
+              style: const TextStyle(fontSize: 11, color: SoulForgeTheme.ash),
+            ),
+          ),
+          Expanded(
+            child: InkWell(
+              onTap: () async {
+                await Clipboard.setData(ClipboardData(text: value));
+                if (ctx.mounted) showSnack(ctx, '已复制：$value');
+              },
+              child: Text(
+                value,
+                style: TextStyle(
+                  fontSize: 11,
+                  fontFamily: 'Consolas',
+                  color: isUrl ? SoulForgeTheme.mint : null,
+                  decoration: isUrl ? TextDecoration.underline : null,
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
   }
 
   void _showPathInfo() {

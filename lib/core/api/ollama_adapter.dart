@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 
 import '../models/settings.dart';
+import '../prompt/prompt_builder.dart';
 import 'backend_adapter.dart';
 
 /// Ollama 原生 API（/api/chat）适配器。
@@ -12,8 +13,8 @@ class OllamaAdapter extends BackendAdapter {
 
   Uri endpoint(ConnectionProfile c) {
     final base = c.effectiveBaseUrl;
-    if (base.endsWith('/api/chat')) return Uri.parse(base);
-    return Uri.parse('$base/api/chat');
+    if (base.endsWith('/api/chat')) return resolveUrl(c, Uri.parse(base));
+    return resolveUrl(c, Uri.parse('$base/api/chat'));
   }
 
   Map<String, dynamic> buildBody(GenerationRequest r) {
@@ -30,15 +31,22 @@ class OllamaAdapter extends BackendAdapter {
 
     final body = <String, dynamic>{
       'model': r.model ?? r.connection.model,
-      'messages': r.messages
-          .map((m) => <String, dynamic>{'role': m.role, 'content': m.content})
-          .toList(),
+      'messages': r.messages.map(_messageJson).toList(),
       'stream': r.stream,
       'options': options,
     };
     body.addAll(r.connection.extraBody);
     body.addAll(r.extraBody);
     return body;
+  }
+
+  /// Ollama 的多模态格式：`images` 是裸 base64 数组，不认 data URL。
+  Map<String, dynamic> _messageJson(BuiltPromptMessage m) {
+    final json = <String, dynamic>{'role': m.role, 'content': m.content};
+    if (m.hasImages) {
+      json['images'] = m.images.map((e) => e.base64Data).toList();
+    }
+    return json;
   }
 
   @override
@@ -130,7 +138,7 @@ class OllamaAdapter extends BackendAdapter {
   Future<List<String>> listModels(ConnectionProfile connection, http.Client client) async {
     try {
       final base = connection.effectiveBaseUrl;
-      final uri = Uri.parse('$base/api/tags');
+      final uri = resolveUrl(connection, Uri.parse('$base/api/tags'));
       final response = await client.get(uri).timeout(const Duration(seconds: 15));
       if (response.statusCode != 200) return <String>[];
       final json = jsonDecode(utf8.decode(response.bodyBytes, allowMalformed: true));
@@ -154,9 +162,9 @@ class KoboldAdapter extends BackendAdapter {
 
   Uri endpoint(ConnectionProfile c) {
     final base = c.effectiveBaseUrl;
-    if (base.endsWith('/generate')) return Uri.parse(base);
-    if (base.endsWith('/api/v1')) return Uri.parse('$base/generate');
-    return Uri.parse('$base/api/v1/generate');
+    if (base.endsWith('/generate')) return resolveUrl(c, Uri.parse(base));
+    if (base.endsWith('/api/v1')) return resolveUrl(c, Uri.parse('$base/generate'));
+    return resolveUrl(c, Uri.parse('$base/api/v1/generate'));
   }
 
   /// 把消息数组拼成 Kobold 的 prompt 格式。
@@ -269,7 +277,7 @@ class KoboldAdapter extends BackendAdapter {
   Future<List<String>> listModels(ConnectionProfile connection, http.Client client) async {
     try {
       final base = connection.effectiveBaseUrl;
-      final uri = Uri.parse('$base/api/v1/model');
+      final uri = resolveUrl(connection, Uri.parse('$base/api/v1/model'));
       final response = await client.get(uri).timeout(const Duration(seconds: 10));
       if (response.statusCode != 200) return <String>[];
       final json = jsonDecode(utf8.decode(response.bodyBytes, allowMalformed: true));

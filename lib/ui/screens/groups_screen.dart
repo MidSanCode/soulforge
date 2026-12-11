@@ -73,6 +73,7 @@ class _GroupsScreenState extends State<GroupsScreen> {
                                     loader: () => app.characters.readAvatar(members[j].id),
                                     name: members[j].name,
                                     size: 38,
+                                    revision: app.avatarRevisionOf(members[j].id),
                                   ),
                                 ),
                             ],
@@ -250,6 +251,7 @@ class _GroupsScreenState extends State<GroupsScreen> {
                                 loader: () => app.characters.readAvatar(card.id),
                                 name: card.name,
                                 size: 32,
+                                revision: app.avatarRevisionOf(card.id),
                               ),
                               dense: true,
                               onChanged: (v) => setInner(() {

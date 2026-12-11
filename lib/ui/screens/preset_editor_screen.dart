@@ -408,7 +408,11 @@ class _PromptListEditor extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return ReorderableListView.builder(
+    // 同 quick_replies_screen：ReorderableListView 注册的自定义无障碍动作
+    // 会踩到引擎 Windows 无障碍桥的状态不同步（flutter#103808），
+    // 表现是一串 `Failed to update ui::AXTree, error: 50`。
+    return ExcludeSemantics(
+      child: ReorderableListView.builder(
       shrinkWrap: true,
       physics: const NeverScrollableScrollPhysics(),
       buildDefaultDragHandles: false,
@@ -481,6 +485,7 @@ class _PromptListEditor extends StatelessWidget {
           ),
         );
       },
+      ),
     );
   }
 }

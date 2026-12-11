@@ -24,11 +24,11 @@ Map<String, dynamic> buildSearchPluginFiles({String id = 'builtin.web_search'}) 
   final manifest = PluginManifest(
     id: id,
     name: '联网搜索',
-    version: '1.1.0',
+    version: '1.3.0',
     author: 'SoulForge',
-    description: '让 AI 自己上网查资料：模型在需要时调用 web_search 工具，'
-        '结果会作为工具消息回到对话里。',
-    homepage: 'https://duckduckgo.com',
+    description: '让 AI 自己上网查资料：模型在需要时调用 web_search 查网页、'
+        '调用 github_search 直接搜 GitHub（走官方 API，不抓网页）。',
+    homepage: 'https://tavily.com',
     tags: <String>['内置', '工具', '搜索'],
     source: PluginSource.builtin,
     permissions: <PluginPermission>[
@@ -55,12 +55,41 @@ Map<String, dynamic> buildSearchPluginFiles({String id = 'builtin.web_search'}) 
           ),
         ],
       ),
+      PluginTool(
+        name: 'github_search',
+        description: '搜索 GitHub 上的仓库 / 代码 / issue / 用户。'
+            '问「有没有现成的库」「这个项目怎么用」「谁做过类似的」这类问题时用它，'
+            '比网页搜索准：返回星数、语言、更新时间这些硬信息。',
+        params: <PluginToolParam>[
+          PluginToolParam(
+            name: 'query',
+            description: '搜索词。可以带 GitHub 限定符，例如 '
+                '`language:dart stars:>1000`、`repo:flutter/flutter`。',
+          ),
+          PluginToolParam(
+            name: 'type',
+            description: 'repositories（默认）/ code / issues / users',
+            required: false,
+          ),
+          PluginToolParam(
+            name: 'limit',
+            description: '返回几条结果，1-10，默认 5',
+            type: 'number',
+            required: false,
+          ),
+        ],
+      ),
     ],
     commands: <PluginCommand>[
       PluginCommand(
         name: 'search',
         description: '手动搜一条看看效果',
         usage: '/$id:search 关键词',
+      ),
+      PluginCommand(
+        name: 'gh',
+        description: '手动搜一次 GitHub',
+        usage: '/$id:gh 关键词',
       ),
       PluginCommand(
         name: 'last',
@@ -92,7 +121,17 @@ function onLoad() {
     ],
     fn: 'tool_web_search'
   });
-  soulforge.log('联网搜索工具已注册');
+  soulforge.api.call('tools.register', {
+    name: 'github_search',
+    description: '搜索 GitHub 上的仓库、代码、issue、用户。问「有没有现成的库」「这个项目怎么用」「谁做过类似的」时用它，比网页搜索准。',
+    params: [
+      { name: 'query', description: '搜索词，可以带 language:dart、stars:>1000、repo:owner/name 这类限定符', type: 'string', required: true },
+      { name: 'type', description: 'repositories（默认）/ code / issues / users', type: 'string', required: false },
+      { name: 'limit', description: '返回几条，1-10，默认 5', type: 'number', required: false }
+    ],
+    fn: 'tool_github_search'
+  });
+  soulforge.log('联网搜索工具已注册（web_search / github_search）');
 }
 
 function onUnload() {
@@ -114,13 +153,14 @@ function pickLimit(args) {
   return n;
 }
 
-function formatResponse(res, query) {
-  if (!res) return '搜索失败：宿主没有返回结果';
-  if (res.ok === false) return '搜索失败：' + (res.error || '未知错误');
+function formatResponse(res, query, title) {
+  var head = title || '搜索';
+  if (!res) return head + '失败：宿主没有返回结果';
+  if (res.ok === false) return head + '失败：' + (res.error || '未知错误');
   var list = res.results || [];
   if (!list.length) return '没有找到与「' + query + '」相关的结果。';
 
-  var out = ['搜索「' + query + '」的结果：'];
+  var out = [head + '「' + query + '」的结果：'];
   for (var i = 0; i < list.length; i++) {
     var r = list[i];
     out.push((i + 1) + '. ' + r.title);
@@ -155,6 +195,37 @@ function tool_web_search(args) {
   return { pending: slot };
 }
 
+// ---------- GitHub 搜索 ----------
+
+// GitHub 的四种搜索返回字段完全不同，类型写错就是 404，
+// 所以这里做一次归一化，别指望模型每次都写对。
+function pickType(args) {
+  var t = ((args && args.type) || '').toString().toLowerCase();
+  if (t.indexOf('code') >= 0) return 'code';
+  if (t.indexOf('issue') >= 0) return 'issues';
+  if (t.indexOf('user') >= 0) return 'users';
+  return 'repositories';
+}
+
+function tool_github_search(args) {
+  var query = pickQuery(args);
+  if (!query) {
+    return { text: '调用 github_search 时必须提供 query 参数。' };
+  }
+  var limit = pickLimit(args);
+  var type = pickType(args);
+  var slot = soulforge.tool.slot();
+
+  soulforge.api.call('search.github', { query: query, type: type, limit: limit }, function (res) {
+    var text = formatResponse(res, query, 'GitHub 搜索');
+    lastResult = text;
+    soulforge.api.call('storage.set', { key: 'lastSearch', value: { query: query, text: text } });
+    soulforge.tool.resolve(slot, { text: text });
+  });
+
+  return { pending: slot };
+}
+
 // ---------- 斜杠命令 ----------
 
 // 命令函数收到的是**字符串**（工具函数收到的是对象）。
@@ -173,6 +244,21 @@ function command_search(args) {
 
   soulforge.api.call('search.web', { query: query, limit: 5 }, function (res) {
     var text = formatResponse(res, query);
+    lastResult = text;
+    soulforge.api.call('storage.set', { key: 'lastSearch', value: { query: query, text: text } });
+    soulforge.tool.resolve(slot, { text: text });
+  });
+
+  return { pending: slot };
+}
+
+function command_gh(args) {
+  var query = argText(args);
+  if (!query) return { text: '用法：/gh 关键词' };
+  var slot = soulforge.tool.slot();
+
+  soulforge.api.call('search.github', { query: query, type: 'repositories', limit: 5 }, function (res) {
+    var text = formatResponse(res, query, 'GitHub 搜索');
     lastResult = text;
     soulforge.api.call('storage.set', { key: 'lastSearch', value: { query: query, text: text } });
     soulforge.tool.resolve(slot, { text: text });

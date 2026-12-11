@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_js/flutter_js.dart';
 
+import 'plugin_log.dart';
 import 'quickjs_types.dart';
 
 export 'quickjs_types.dart';
@@ -44,7 +45,7 @@ class QuickJsSandbox {
 
   JavascriptRuntime? _runtime;
   bool _disposed = false;
-  final List<String> _logs = <String>[];
+  final PluginLogBuffer _log = PluginLogBuffer();
 
   /// 同步宿主调用处理器：入参 (method, args)，返回可直接 JSON 化的结果。
   ///
@@ -62,15 +63,26 @@ class QuickJsSandbox {
   /// 测试应据此跳过而不是失败。
   static bool? _availabilityCache;
 
+  /// 探测失败的原因。`isSupported` 只有 bool，说不出「为什么」；
+  /// 排查时这句比一个 false 有用得多。
+  static String _availabilityError = '';
+
+  static String get availabilityError => _availabilityError;
+
   static bool get isSupported {
     if (!platformSupported) return false;
     return _availabilityCache ?? false;
   }
 
   /// 主动探测一次原生库可用性（幂等，结果缓存）。
+  ///
+  /// 失败时不吞异常细节：`flutter_js` 在 dll 缺失时抛的是
+  /// `ArgumentError: Invalid argument(s): Failed to load dynamic library ...`，
+  /// 把原文留下来，用户点「日志」才能看到到底缺哪个文件。
   static Future<bool> probeAvailability() async {
     if (!platformSupported) {
       _availabilityCache = false;
+      _availabilityError = '当前平台不支持（Web 端无 dart:ffi）';
       return false;
     }
     if (_availabilityCache != null) return _availabilityCache!;
@@ -80,8 +92,10 @@ class QuickJsSandbox {
       runtime.evaluate('1+1');
       handle = QuickJsRuntimeHandle(runtime);
       _availabilityCache = true;
-    } catch (_) {
+      _availabilityError = '';
+    } catch (e) {
       _availabilityCache = false;
+      _availabilityError = e.toString();
     } finally {
       handle?.dispose();
     }
@@ -92,11 +106,19 @@ class QuickJsSandbox {
   @visibleForTesting
   static void resetAvailabilityCache() {
     _availabilityCache = null;
+    _availabilityError = '';
   }
 
   bool get isReady => _runtime != null && !_disposed;
 
-  List<String> get logs => List<String>.unmodifiable(_logs);
+  List<String> get logs => _log.lines;
+
+  /// 结构化日志（UI 用来分级筛选）。
+  List<PluginLogEntry> get logEntries => _log.entries;
+
+  /// 直接写一条日志。宿主用它把「宿主侧的失败」也记到插件的账上。
+  void log(PluginLogLevel level, String message, {String detail = ''}) =>
+      _log.add(level, message, detail: detail);
 
   /// 初始化运行时并注入垫片与桥。
   Future<void> init() async {
@@ -109,10 +131,12 @@ class QuickJsSandbox {
       // xhr: false —— 不注入网络能力，网络必须走宿主 API
       _runtime = getJavascriptRuntime(xhr: false);
     } catch (e) {
+      _log.error('QuickJS 初始化失败', detail: describePluginError(e));
       throw StateError('QuickJS 初始化失败: $e');
     }
     _installShims();
     _installBridge();
+    _log.info('沙箱已就绪（超时 ${timeoutMs}ms）');
   }
 
   void _installShims() {
@@ -123,16 +147,32 @@ var __sf_results = {};
 var __sf_nextId = 1;
 
 var console = {
-  log: function(){ __sf_logs.push(Array.prototype.slice.call(arguments).join(' ')); },
-  info: function(){ __sf_logs.push(Array.prototype.slice.call(arguments).join(' ')); },
-  warn: function(){ __sf_logs.push('[warn] ' + Array.prototype.slice.call(arguments).join(' ')); },
-  error: function(){ __sf_logs.push('[error] ' + Array.prototype.slice.call(arguments).join(' ')); }
+  log: function(){ __sf_pushLog('info', arguments); },
+  info: function(){ __sf_pushLog('info', arguments); },
+  warn: function(){ __sf_pushLog('warn', arguments); },
+  error: function(){ __sf_pushLog('error', arguments); },
+  debug: function(){ __sf_pushLog('debug', arguments); }
 };
+
+// 日志按「结构化条目」收集，不是拼成一整段文本。
+// 以前 takeLogs() 用 '\n' 把所有输出 join 起来，插件打一条多行日志
+// （异常堆栈、格式化 JSON）就会被拆成好几条，级别也丢了。
+function __sf_pushLog(level, args){
+  var parts = [];
+  for (var i = 0; i < args.length; i++) {
+    var v = args[i];
+    if (typeof v === 'string') { parts.push(v); continue; }
+    try { parts.push(JSON.stringify(v)); } catch (e) { parts.push('' + v); }
+  }
+  __sf_logs.push({ level: level, text: parts.join(' ') });
+  // 插件死循环打日志时别把内存吃光
+  if (__sf_logs.length > 1000) __sf_logs.splice(0, __sf_logs.length - 1000);
+}
 
 function __sf_takeLogs(){
   var out = __sf_logs.slice(0);
   __sf_logs.length = 0;
-  return out.join('\n');
+  try { return JSON.stringify(out); } catch (e) { return '[]'; }
 }
 
 function __sf_drain(){
@@ -220,49 +260,71 @@ var soulforge = {
         try {
           final decoded = jsonDecode(argsJson);
           if (decoded is Map) parsed = Map<String, dynamic>.from(decoded);
-        } catch (_) {}
+        } catch (e) {
+          _log.warn(
+            '同步调用 $method 的参数不是合法 JSON',
+            detail: '${describePluginError(e)}\n原文：$argsJson',
+          );
+        }
         final handler = syncHandler;
         if (handler == null) {
+          _log.warn('同步调用 $method 被拒：宿主桥还没接上');
           return jsonEncode(<String, dynamic>{'ok': false, 'error': 'bridge_not_ready'});
         }
         final result = handler(method, parsed);
         return jsonEncode(<String, dynamic>{'ok': true, 'data': result});
       } catch (e) {
-        return jsonEncode(<String, dynamic>{'ok': false, 'error': e.toString()});
+        // 桥里的异常会以字符串形式回到 JS，插件里常常 catch 一下就算了；
+        // 不记到宿主日志里就彻底消失了。
+        final text = describePluginError(e);
+        _log.error('同步调用失败', detail: text);
+        return jsonEncode(<String, dynamic>{'ok': false, 'error': text});
       }
     }
 
     try {
       _runtime!.setupBridge('__sf_sync', bridgeHandler as dynamic);
-    } catch (_) {
-      // 某些平台不支持 setupBridge；此时插件只能使用无宿主能力的功能
+    } catch (e) {
+      // 某些平台不支持 setupBridge；此时插件只能使用无宿主能力的功能。
+      // 这个失败必须说出来：否则插件里 readSync 永远返回空，看起来像
+      // 「插件逻辑写错了」。
+      _log.warn(
+        '同步桥注册失败，插件将无法使用 readSync',
+        detail: describePluginError(e),
+      );
     }
   }
 
   /// 执行一段脚本。
   Future<ScriptResult> evaluate(String code, {String? sourceName}) async {
     if (!isReady) await init();
+    final where = sourceName ?? 'plugin:$pluginId';
     final stopwatch = Stopwatch()..start();
     try {
-      final result = _runtime!.evaluate(code, sourceUrl: sourceName ?? 'plugin:$pluginId');
+      final result = _runtime!.evaluate(code, sourceUrl: where);
       stopwatch.stop();
       _collectLogs();
 
       if (result.isError) {
+        // 脚本报错是插件开发里最常见的失败，必须留痕：以前这里只把
+        // 错误塞进返回值，日志里一个字都没有，用户点「日志」只能看到空白。
+        _log.error('脚本执行失败：$where', detail: result.stringResult);
         return ScriptResult(
           ok: false,
           error: result.stringResult,
           durationMs: stopwatch.elapsedMilliseconds,
-          logs: List<String>.from(_logs),
+          logs: logs,
         );
       }
 
       if (stopwatch.elapsedMilliseconds > timeoutMs) {
+        final msg = '脚本执行超时（${stopwatch.elapsedMilliseconds}ms > ${timeoutMs}ms）';
+        _log.error(msg, detail: where);
         return ScriptResult(
           ok: false,
-          error: '脚本执行超时（${stopwatch.elapsedMilliseconds}ms > ${timeoutMs}ms）',
+          error: msg,
           durationMs: stopwatch.elapsedMilliseconds,
-          logs: List<String>.from(_logs),
+          logs: logs,
         );
       }
 
@@ -270,15 +332,17 @@ var soulforge = {
         ok: true,
         value: _normalize(result.stringResult),
         durationMs: stopwatch.elapsedMilliseconds,
-        logs: List<String>.from(_logs),
+        logs: logs,
       );
     } catch (e) {
       stopwatch.stop();
+      final text = describePluginError(e);
+      _log.error('脚本执行抛异常：$where', detail: text);
       return ScriptResult(
         ok: false,
-        error: e.toString(),
+        error: text,
         durationMs: stopwatch.elapsedMilliseconds,
-        logs: List<String>.from(_logs),
+        logs: logs,
       );
     }
   }
@@ -294,37 +358,66 @@ var soulforge = {
     Object? args = const <String, dynamic>{},
   ]) async {
     final jsonArgs = jsonEncode(args);
+    // 结果统一包一层 `{__sf_result: ...}` 再 stringify。
+    //
+    // 不包的话「返回字符串」和「返回对象」在 Dart 侧长得不一样：
+    // `evaluate()` 的 `_normalize` 会把 `{"a":1}` 直接解成 Map，而
+    // `"一段文本"` 会被解成裸 String。以前这里不管拿到什么都再做一次
+    // `jsonDecode(value.toString())`——Map 的 toString() 是 `{a: 1}` 这种
+    // 非 JSON 文本，于是 /search 这类「返回一段话」的命令全报
+    // 「函数返回不可序列化」。包一层之后外层永远是对象，
+    // 里面装的是什么类型都不影响解析。
     final code = '''
 (function(){
   if (typeof $functionName !== 'function') {
     throw new Error('函数 $functionName 未定义');
   }
   var __r = $functionName($jsonArgs);
-  if (__r === undefined) return 'null';
-  return JSON.stringify(__r);
+  if (typeof __r === 'function') {
+    throw new Error('函数 $functionName 返回了函数，宿主无法接收');
+  }
+  var __w;
+  try {
+    __w = JSON.stringify({ __sf_result: __r === undefined ? null : __r });
+  } catch (e) {
+    throw new Error('函数 $functionName 的返回值无法转成 JSON（可能含循环引用）: ' + e);
+  }
+  return __w;
 })()
 ''';
     final result = await evaluate(code, sourceName: 'plugin:$pluginId#$functionName');
     if (!result.ok) return result;
-    final text = result.value?.toString() ?? 'null';
-    if (text == 'null') {
-      return ScriptResult(ok: true, value: null, durationMs: result.durationMs, logs: result.logs);
-    }
-    try {
-      return ScriptResult(
-        ok: true,
-        value: jsonDecode(text),
-        durationMs: result.durationMs,
-        logs: result.logs,
+
+    final unwrapped = unwrapCallResult(result.value);
+    if (!unwrapped.ok) {
+      // 解包失败说明 JS 侧交出来的不是我们约定的包装对象。把拿到的原文
+      // 记进日志——以前这里只返回一句错误，用户完全看不到到底拿到了什么。
+      final preview = _previewOf(result.value);
+      _log.error(
+        '函数 $functionName 的返回值无法解包',
+        detail: '${unwrapped.error}\n原文：$preview',
       );
-    } catch (e) {
       return ScriptResult(
         ok: false,
-        error: '函数返回不可序列化: $e',
+        error: '插件 $functionName ${unwrapped.error}',
         durationMs: result.durationMs,
         logs: result.logs,
       );
     }
+    return ScriptResult(
+      ok: true,
+      value: unwrapped.value,
+      durationMs: result.durationMs,
+      logs: result.logs,
+    );
+  }
+
+  /// 日志里放原文预览：太长就截断，避免把整个响应体糊进去。
+  static String _previewOf(Object? value) {
+    if (value == null) return 'null';
+    final text = value.toString();
+    final flat = text.replaceAll(RegExp(r'\s+'), ' ').trim();
+    return flat.length <= 300 ? flat : '${flat.substring(0, 300)}…';
   }
 
   /// 取出 JS 侧挂起的宿主调用。
@@ -332,27 +425,51 @@ var soulforge = {
     if (!isReady) return <PendingHostCall>[];
     final result = await evaluate('__sf_drain()');
     if (!result.ok) return <PendingHostCall>[];
-    final raw = result.value?.toString() ?? '[]';
-    try {
-      final decoded = jsonDecode(raw);
-      if (decoded is! List) return <PendingHostCall>[];
-      final calls = <PendingHostCall>[];
-      for (final item in decoded) {
-        if (item is! Map) continue;
-        final map = Map<String, dynamic>.from(item);
-        final args = map['args'] is Map
-            ? Map<String, dynamic>.from(map['args'] as Map)
-            : <String, dynamic>{};
-        calls.add(PendingHostCall(
-          id: (map['id'] as num?)?.toInt() ?? 0,
-          method: (map['method'] ?? '').toString(),
-          args: args,
-        ));
+
+    // `evaluate()` 的 `_normalize` 已经把 JSON 文本解成了 List。
+    // 以前这里又对 `result.value` 做 `toString()` 再 `jsonDecode`——
+    // `List.toString()` 是 `[{id: 1, ...}]`（键没引号），必然解析失败，
+    // 于是**挂起的宿主调用全被当成空队列丢掉**：搜索请求一次都发不出去，
+    // 插件只能干等 30 秒然后报「工具执行超时」。
+    // 现在 List 直接用，String 才去解析（两种形态都吃）。
+    dynamic decoded = result.value;
+    if (decoded is String) {
+      try {
+        decoded = jsonDecode(decoded);
+      } catch (e) {
+        // 以前这里静默 return：队列被丢掉，表现成「工具永远超时」，
+        // 日志里却什么线索都没有。至少留一条原文预览。
+        _log.error(
+          '取挂起调用失败：drain 返回值不是合法 JSON',
+          detail: '${describePluginError(e)}\n原文：${_previewOf(decoded)}',
+        );
+        return <PendingHostCall>[];
       }
-      return calls;
-    } catch (_) {
+    }
+    if (decoded is! List) {
+      if (decoded != null) {
+        _log.warn(
+          '取挂起调用失败：drain 返回的不是数组',
+          detail: '实际类型 ${decoded.runtimeType}，原文：${_previewOf(decoded)}',
+        );
+      }
       return <PendingHostCall>[];
     }
+
+    final calls = <PendingHostCall>[];
+    for (final item in decoded) {
+      if (item is! Map) continue;
+      final map = Map<String, dynamic>.from(item);
+      final args = map['args'] is Map
+          ? Map<String, dynamic>.from(map['args'] as Map)
+          : <String, dynamic>{};
+      calls.add(PendingHostCall(
+        id: (map['id'] as num?)?.toInt() ?? 0,
+        method: (map['method'] ?? '').toString(),
+        args: args,
+      ));
+    }
+    return calls;
   }
 
   /// 取出工具异步结果的槽位。
@@ -371,7 +488,13 @@ var soulforge = {
     String json;
     try {
       json = jsonEncode(value);
-    } catch (_) {
+    } catch (e) {
+      // 宿主交回来的东西 JSON 化失败（比如带了 DateTime / 自定义对象）。
+      // 这条以前被完全吞掉，插件侧只会看到「槽位永远填不上」。
+      _log.error(
+        '宿主调用 #$id 的结果无法序列化',
+        detail: '${describePluginError(e)}\n值：${_previewOf(value)}',
+      );
       json = jsonEncode(<String, dynamic>{'error': 'result_not_serializable'});
     }
     await evaluate('__sf_resolve($id, ${_jsStringLiteral(json)})');
@@ -391,17 +514,46 @@ var soulforge = {
     if (runtime == null) return;
     try {
       final logs = runtime.evaluate('__sf_takeLogs()');
-      if (!logs.isError) {
-        final text = logs.stringResult;
-        if (text.isNotEmpty && text != 'null') {
-          _logs.addAll(text.split('\n'));
-          // 限制日志长度，避免内存增长
-          if (_logs.length > 500) {
-            _logs.removeRange(0, _logs.length - 500);
+      if (logs.isError) return;
+      final text = logs.stringResult;
+      if (text.isEmpty || text == 'null') return;
+
+      // 垫片返回的是 `[{level, text}, ...]`。也兼容老格式（纯文本行），
+      // 免得某个平台的桥接层把 JSON 吞掉之后一条日志都收不到。
+      dynamic decoded;
+      try {
+        decoded = jsonDecode(text);
+      } catch (_) {
+        decoded = null;
+      }
+      if (decoded is List) {
+        for (final item in decoded) {
+          if (item is Map) {
+            final line = (item['text'] ?? '').toString();
+            if (line.trim().isEmpty) continue;
+            _log.add(PluginLogLevelInfo.parse(item['level']?.toString()), line);
+          } else if (item != null) {
+            final line = item.toString();
+            if (line.trim().isNotEmpty) _log.info(line);
           }
         }
+        return;
       }
-    } catch (_) {}
+
+      // 兜底：按行拆，认 `[warn]` / `[error]` 前缀
+      for (final line in text.split('\n')) {
+        if (line.trim().isEmpty) continue;
+        final match = RegExp(r'^\[(warn|error|debug)\]\s*').firstMatch(line);
+        if (match == null) {
+          _log.info(line);
+        } else {
+          _log.add(PluginLogLevelInfo.parse(match.group(1)), line.substring(match.end));
+        }
+      }
+    } catch (e) {
+      // 日志采集自己失败也要能看见，否则排查时完全瞎。
+      _log.warn('采集插件控制台输出失败', detail: describePluginError(e));
+    }
   }
 
   dynamic _normalize(String raw) {

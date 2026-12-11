@@ -44,8 +44,11 @@ class _HomeShellState extends State<HomeShell> {
     super.initState();
     _plugins = widget.pluginManager ?? PluginManager(appState: widget.appState);
     // 启动后异步激活已启用的插件
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      _plugins.activateAll();
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      // 先升级内置插件，再激活：顺序反了就会先跑起老版本，
+      // 新工具要等下次启动才出现。
+      await _plugins.upgradeBuiltinPlugins();
+      await _plugins.activateAll();
     });
     // 周期泵：处理插件排队的异步调用（网络、AI 等）
     _pumpTimer = Timer.periodic(const Duration(milliseconds: 300), (_) {

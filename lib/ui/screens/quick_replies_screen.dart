@@ -40,7 +40,16 @@ class _QuickRepliesScreenState extends State<QuickRepliesScreen> {
               actionLabel: '创建快捷回复',
               onAction: () => _edit(null),
             )
-          : ReorderableListView.builder(
+          // ExcludeSemantics 是绕引擎 bug 的补丁，不是设计选择：
+          // ReorderableListView 会给每个条目注册「自定义无障碍动作」，
+          // 而 Flutter 引擎的 Windows 无障碍桥对这类动作的状态会走岔
+          // （flutter#103808）。走岔之后**后续每一次**语义树更新都会报
+          // `Failed to update ui::AXTree, error: 50 ... Nodes left pending`，
+          // 也就是「关弹窗、切页面时冒出来的一串 AXTree 报错」。
+          // 代价：这一页对屏幕阅读器不可见，换来整棵语义树不再坏掉。
+          // 引擎修好后删掉这层 ExcludeSemantics 即可。
+          : ExcludeSemantics(
+              child: ReorderableListView.builder(
               padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
               itemCount: app.quickReplyList.length,
               onReorderItem: (oldIndex, newIndex) async {
@@ -108,6 +117,7 @@ class _QuickRepliesScreenState extends State<QuickRepliesScreen> {
                   ),
                 );
               },
+              ),
             ),
     );
   }

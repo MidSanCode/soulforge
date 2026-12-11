@@ -159,7 +159,16 @@ Future<bool> confirmDialog(
 
 /// 显示提示条。
 void showSnack(BuildContext context, String message, {bool error = false}) {
-  ScaffoldMessenger.of(context).showSnackBar(
+  showSnackOn(ScaffoldMessenger.of(context), message, error: error);
+}
+
+/// 用已经拿到的 messenger 弹提示条。
+///
+/// 页面要被 `pop` 掉时用这个：先把 messenger 取出来，再关页面，最后弹提示。
+/// 反过来写（先弹再 pop）的话，SnackBar 会在关闭动画那一帧被搬到另一个
+/// Scaffold 上，Windows 的无障碍桥会为此报一串 `Failed to update ui::AXTree`。
+void showSnackOn(ScaffoldMessengerState messenger, String message, {bool error = false}) {
+  messenger.showSnackBar(
     SnackBar(
       content: Row(
         children: <Widget>[

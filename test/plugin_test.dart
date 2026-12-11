@@ -7,6 +7,7 @@ import 'package:soulforge/core/plugins/plugin_manifest.dart';
 import 'package:soulforge/core/plugins/plugin_manager.dart';
 import 'package:soulforge/core/plugins/plugin_permissions.dart';
 import 'package:soulforge/core/plugins/quickjs_sandbox.dart';
+import 'package:soulforge/core/plugins/search_plugin.dart';
 import 'package:soulforge/state/app_state.dart';
 
 import 'helpers/repo_factory.dart';
@@ -444,6 +445,50 @@ var id = soulforge.api.call('test.method', {a: 1}, function(r){ __captured = r; 
     }, skip: !jsRuntimeReady ? '测试环境无 QuickJS 原生库' : null);
   });
 
+  group('内置搜索插件', () {
+    test('同时声明 web_search 与 github_search', () {
+      final files = buildSearchPluginFiles(id: 'builtin.web_search');
+      final manifest = PluginManifest.fromJson(
+        Map<String, dynamic>.from(
+          jsonDecode(files['plugin.json'] as String) as Map,
+        ),
+      );
+      final names = manifest.tools.map((t) => t.name).toList();
+      expect(names, containsAll(<String>['web_search', 'github_search']));
+      // 命令也要在清单里，否则 /gh 打不出来
+      expect(manifest.commands.map((c) => c.name), contains('gh'));
+      expect(files['main.js'], contains('search.github'));
+    });
+
+    test('版本变旧时自动升级，没装过的不会被装上', () async {
+      final manager = PluginManager(appState: app);
+
+      // 先什么都不装：升级器不能替用户做决定
+      await manager.upgradeBuiltinPlugins();
+      expect(app.pluginById('builtin.web_search'), isNull);
+
+      final files = buildSearchPluginFiles(id: 'builtin.web_search');
+      final manifestJson =
+          jsonDecode(files['plugin.json'] as String) as Map<String, dynamic>;
+      final old = Map<String, dynamic>.from(manifestJson)..['version'] = '0.9.0';
+      await manager.install(
+        <String, dynamic>{
+          'plugin.json': jsonEncode(old),
+          'main.js': files['main.js'],
+        },
+        source: PluginSource.builtin,
+      );
+      expect(app.pluginById('builtin.web_search')!.version, '0.9.0');
+
+      await manager.upgradeBuiltinPlugins();
+
+      final after = app.pluginById('builtin.web_search')!;
+      expect(after.version, manifestJson['version']);
+      expect(after.version, isNot('0.9.0'));
+      manager.dispose();
+    });
+  });
+
   group('PluginManager', () {
     test('未确认风险的插件无法启用', () async {
       final manager = PluginManager(appState: app);
@@ -677,6 +722,57 @@ function command_ping(args){
         () => guard.require(PluginPermission.readCharacters),
         throwsA(isA<PluginPermissionException>()),
       );
+    });
+  });
+
+  group('callFunction 返回值解包', () {
+    test('对象形态：取出 __sf_result 里的字符串', () {
+      // 这是 /search 报「函数返回不可序列化」的现场：
+      // evaluate 的 _normalize 已经把 JSON 文本解成 Map，
+      // 老代码又对 Map.toString() 做 jsonDecode，必然失败。
+      final result = unwrapCallResult(<String, dynamic>{
+        '__sf_result': '没有找到与「测试」相关的结果。',
+      });
+      expect(result.ok, isTrue);
+      expect(result.value, '没有找到与「测试」相关的结果。');
+    });
+
+    test('对象形态：嵌套对象原样取出', () {
+      final result = unwrapCallResult(<String, dynamic>{
+        '__sf_result': <String, dynamic>{'pending': 'slot_1'},
+      });
+      expect(result.ok, isTrue);
+      expect((result.value as Map)['pending'], 'slot_1');
+    });
+
+    test('__sf_result 为 null 时也算成功', () {
+      final result = unwrapCallResult(<String, dynamic>{'__sf_result': null});
+      expect(result.ok, isTrue);
+      expect(result.value, isNull);
+    });
+
+    test('字符串形态：再解析一次 JSON 文本', () {
+      final result = unwrapCallResult('{"__sf_result":"结果文本"}');
+      expect(result.ok, isTrue);
+      expect(result.value, '结果文本');
+    });
+
+    test('没有包装层时原样返回', () {
+      final result = unwrapCallResult(<String, dynamic>{'text': 'hi'});
+      expect(result.ok, isTrue);
+      expect((result.value as Map)['text'], 'hi');
+    });
+
+    test('非法 JSON 文本报出可读错误', () {
+      final result = unwrapCallResult('{not json}');
+      expect(result.ok, isFalse);
+      expect(result.error, contains('不是合法 JSON'));
+    });
+
+    test('纯文本不当作 JSON 解析', () {
+      final result = unwrapCallResult('普通一段话');
+      expect(result.ok, isTrue);
+      expect(result.value, '普通一段话');
     });
   });
 }
