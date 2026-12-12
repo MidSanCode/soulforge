@@ -136,6 +136,23 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      # flutter-action 内部用 `unzip` 解压 SDK，但 windows-latest 镜像
+      # 某次更新后把 unzip 从 PATH 里拿掉了，直接报
+      # `setup.sh: line 54: unzip: command not found`（exit 127）。
+      # 这里补上，别指望镜像自带。
+      - name: 确保 unzip 可用
+        shell: pwsh
+        run: |
+          if (Get-Command unzip -ErrorAction SilentlyContinue) {
+            Write-Host "unzip 已存在：$((Get-Command unzip).Source)"
+            exit 0
+          }
+          Write-Host "unzip 缺失，安装中…"
+          choco install unzip -y --no-progress
+          # choco 装到 C:\ProgramData\chocolatey\bin，刷新当前进程的 PATH
+          $env:Path = "$env:Path;C:\ProgramData\chocolatey\bin"
+          Write-Host "unzip => $((Get-Command unzip).Source)"
+
       - name: 安装 Flutter
         uses: subosito/flutter-action@v2
         with:
